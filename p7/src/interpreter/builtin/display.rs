@@ -152,9 +152,20 @@ pub(crate) fn builtin_min(ctx: &mut Context) -> ContextResult<()> {
             ctx.stack_frame_mut()?.stack.push(Data::Int(a.min(b)));
             Ok(())
         }
-        _ => Err(RuntimeError::Other(
-            "min: arguments must be int".to_string(),
-        )),
+        (Data::Float(a), Data::Float(b)) => {
+            ctx.stack_frame_mut()?.stack.push(Data::Float(a.min(b)));
+            Ok(())
+        }
+        (Data::String(a), Data::String(b)) => {
+            let smaller = if a.as_ref() <= b.as_ref() { a } else { b };
+            ctx.stack_frame_mut()?.stack.push(Data::String(smaller));
+            Ok(())
+        }
+        (a, b) => Err(RuntimeError::Other(format!(
+            "min: arguments must be two values of the same orderable type \
+             (int, float or string), found {:?} and {:?}",
+            a, b
+        ))),
     }
 }
 
@@ -174,9 +185,20 @@ pub(crate) fn builtin_max(ctx: &mut Context) -> ContextResult<()> {
             ctx.stack_frame_mut()?.stack.push(Data::Int(a.max(b)));
             Ok(())
         }
-        _ => Err(RuntimeError::Other(
-            "max: arguments must be int".to_string(),
-        )),
+        (Data::Float(a), Data::Float(b)) => {
+            ctx.stack_frame_mut()?.stack.push(Data::Float(a.max(b)));
+            Ok(())
+        }
+        (Data::String(a), Data::String(b)) => {
+            let larger = if a.as_ref() >= b.as_ref() { a } else { b };
+            ctx.stack_frame_mut()?.stack.push(Data::String(larger));
+            Ok(())
+        }
+        (a, b) => Err(RuntimeError::Other(format!(
+            "max: arguments must be two values of the same orderable type \
+             (int, float or string), found {:?} and {:?}",
+            a, b
+        ))),
     }
 }
 
@@ -198,14 +220,53 @@ pub(crate) fn builtin_clamp(ctx: &mut Context) -> ContextResult<()> {
         .ok_or(RuntimeError::StackUnderflow)?;
     match (value, lo, hi) {
         (Data::Int(v), Data::Int(lo), Data::Int(hi)) => {
+            if lo > hi {
+                return Err(RuntimeError::Other(format!(
+                    "clamp: lo ({}) must not exceed hi ({})",
+                    lo, hi
+                )));
+            }
             ctx.stack_frame_mut()?
                 .stack
                 .push(Data::Int(v.clamp(lo, hi)));
             Ok(())
         }
-        _ => Err(RuntimeError::Other(
-            "clamp: arguments must be int".to_string(),
-        )),
+        (Data::Float(v), Data::Float(lo), Data::Float(hi)) => {
+            // `f64::clamp` panics on NaN bounds or `lo > hi`; report those as
+            // runtime errors rather than aborting the host.
+            if lo.is_nan() || hi.is_nan() || lo > hi {
+                return Err(RuntimeError::Other(format!(
+                    "clamp: lo ({}) must not exceed hi ({}) and neither may be NaN",
+                    lo, hi
+                )));
+            }
+            ctx.stack_frame_mut()?
+                .stack
+                .push(Data::Float(v.clamp(lo, hi)));
+            Ok(())
+        }
+        (Data::String(v), Data::String(lo), Data::String(hi)) => {
+            if lo.as_ref() > hi.as_ref() {
+                return Err(RuntimeError::Other(format!(
+                    "clamp: lo ({:?}) must not exceed hi ({:?})",
+                    lo, hi
+                )));
+            }
+            let clamped = if v.as_ref() < lo.as_ref() {
+                lo
+            } else if v.as_ref() > hi.as_ref() {
+                hi
+            } else {
+                v
+            };
+            ctx.stack_frame_mut()?.stack.push(Data::String(clamped));
+            Ok(())
+        }
+        (v, lo, hi) => Err(RuntimeError::Other(format!(
+            "clamp: arguments must be three values of the same orderable type \
+             (int, float or string), found {:?}, {:?} and {:?}",
+            v, lo, hi
+        ))),
     }
 }
 

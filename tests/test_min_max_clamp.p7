@@ -23,3 +23,31 @@ fn test_clamp_above() -> int { return clamp(15, 0, 10); }
 
 @test(expected_type = "int", expected_value = "0")
 fn test_max_with_zero() -> int { return max(-5, 0); }
+
+// --- float / string forms -------------------------------------------------
+// `min` / `max` / `clamp` are generic over the builtin `Ord` proto, so the
+// same bare (inferred) call form works for every orderable primitive. The
+// float overload exists specifically to replace the letterbox-fit idiom
+// `if sx < sy { sx } else { sy }` that the UI scripts spelled out by hand.
+
+@test(expected_type = "float", expected_value = "0.25")
+fn test_min_float() -> float { return min(1.5, 0.25); }
+
+@test(expected_type = "float", expected_value = "1.5")
+fn test_max_float() -> float { return max(1.5, 0.25); }
+
+@test(expected_type = "float", expected_value = "1")
+fn test_clamp_float_above() -> float { return clamp(2.5, 0.0, 1.0); }
+
+@test(expected_type = "float", expected_value = "0")
+fn test_clamp_float_below() -> float { return clamp(-2.5, 0.0, 1.0); }
+
+// Letterbox fit: scale a 800x600 canvas into a 1600x600 viewport.
+@test(expected_type = "float", expected_value = "1")
+fn test_fit_scale() -> float { return min(1600.0 / 800.0, 600.0 / 600.0); }
+
+@test(expected_type = "string", expected_value = "apple")
+fn test_min_string() -> string { return min("pear", "apple"); }
+
+@test(expected_type = "string", expected_value = "pear")
+fn test_max_string() -> string { return max("pear", "apple"); }

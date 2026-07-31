@@ -270,7 +270,7 @@ impl Generator {
         &mut self,
         base_func_id: FunctionId,
         type_args: Vec<Type>,
-        base_name: &str,
+        _base_name: &str,
         line: usize,
         col: usize,
     ) -> SaResult<(u32, FunctionId, u32)> {
@@ -347,14 +347,31 @@ impl Generator {
 
         let parsed_return_type = base_func.generic_return_type.as_ref();
 
-        let body = base_func
-            .generic_body
-            .as_ref()
-            .ok_or_else(|| SemanticError::TypeMismatch {
-                lhs: "generic function".to_string(),
-                rhs: "missing generic body".to_string(),
-                pos: SourcePos::at(line, col),
-            })?;
+        // Intrinsic generic functions (e.g. `@intrinsic(name="builtin.min")
+        // pub fn min<T: Ord>(a: T, b: T) -> T;`) are signature-only: there is
+        // no body to monomorphize. We still need a monomorphized *signature*
+        // so the call site type-checks against the substituted parameter and
+        // return types; codegen then lowers the call to the host intrinsic
+        // rather than to a generated body.
+        //
+        // NOTE: the parser records an *empty* body (`vec![]`) rather than
+        // `None` for an intrinsic declaration, so the intrinsic check has to
+        // come first — otherwise we would queue an empty block for generation
+        // and it would type-check as `unit` against the declared return type.
+        let body = if base_func.intrinsic_name.is_some() {
+            None
+        } else {
+            match base_func.generic_body.as_ref() {
+                Some(body) => Some(body),
+                None => {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: "generic function".to_string(),
+                        rhs: "missing generic body".to_string(),
+                        pos: SourcePos::at(line, col),
+                    });
+                }
+            }
+        };
 
         // Build type parameter substitution map for parsed types
         let mut parsed_type_substitution: std::collections::HashMap<InternedString, ParsedType> =
@@ -439,9 +456,20 @@ impl Generator {
             .insert(cache_key, new_func_id);
 
         // Create symbol for the monomorphized function with placeholder address
-        // We'll generate the actual bytecode later to avoid inline generation
+        // We'll generate the actual bytecode later to avoid inline generation.
+        //
+        // The symbol's *name* is the mangled `foo<int>` form, NOT the base name.
+        // `push_symbol` registers the symbol in the enclosing scope's `children`
+        // map keyed by name, and that entry outlives the matching `pop_symbol`
+        // (which only unwinds `symbol_chain`). Registering under the base name
+        // therefore permanently overwrote the generic declaration, so a second
+        // instantiation at a different type in the same scope resolved `foo` to
+        // the already-monomorphized `foo<int>` and failed with
+        // "0 type parameters / 1 type arguments". Callers reach this symbol via
+        // the returned `symbol_id` or by scanning `symbols` for the qualified
+        // name, so nothing depends on the base-name entry.
         let symbol = Symbol::new(
-            InternedString::from(base_name),
+            monomorphized_name.clone(),
             monomorphized_name.clone(),
             SymbolKind::Function {
                 func_id: new_func_id,
@@ -452,14 +480,18 @@ impl Generator {
         self.symbol_table.push_symbol(symbol);
         let symbol_id = (self.symbol_table.symbols.len() - 1) as u32;
 
-        // Queue this monomorphization for later bytecode generation
-        self.pending_monomorphizations.push((
-            symbol_id,
-            new_func_id,
-            body.clone(),
-            monomorphized_func.param_names.clone(),
-            monomorphized_params.clone(),
-        ));
+        // Queue this monomorphization for later bytecode generation. Intrinsic
+        // generics have no body to generate — the call site emits `InvokeHost`
+        // straight from `intrinsic_name`, so there is nothing to queue.
+        if let Some(body) = body {
+            self.pending_monomorphizations.push((
+                symbol_id,
+                new_func_id,
+                body.clone(),
+                monomorphized_func.param_names.clone(),
+                monomorphized_params.clone(),
+            ));
+        }
 
         // Don't generate bytecode here - it will be generated later
         // Just return the symbol_id so the caller can emit a call instruction
@@ -710,7 +742,8 @@ impl Generator {
                     }
                     None => {
                         // Primitive types — check if they have builtin proto conformance
-                        // Primitives implicitly satisfy Hash, Eq, and Display protos
+                        // Primitives implicitly satisfy Hash, Eq, and Display protos;
+                        // the *orderable* primitives additionally satisfy Ord.
                         let proto_def = self.symbol_table.get_type(proto_type_id);
                         let proto_name: &str = match proto_def {
                             TypeDefinition::Proto(p) => &p.qualified_name,
@@ -723,7 +756,11 @@ impl Generator {
                             || proto_name.ends_with(".Display")
                             || proto_name == "Display";
 
-                        if !is_builtin_proto {
+                        let is_ord_proto = proto_name.ends_with(".Ord") || proto_name == "Ord";
+                        let satisfies_ord =
+                            is_ord_proto && Self::is_orderable_primitive(concrete_type);
+
+                        if !is_builtin_proto && !satisfies_ord {
                             let type_name = self.type_display_name(concrete_type);
                             return Err(SemanticError::Other(format!(
                                 "Type '{}' does not satisfy proto '{}' required by type parameter '{}' of '{}' at line {} column {}",
@@ -735,6 +772,30 @@ impl Generator {
             }
         }
         Ok(())
+    }
+
+    /// True for the primitives that carry a total order and therefore
+    /// implicitly satisfy the builtin `Ord` proto: `int` (and its
+    /// fixed-width variants), `float`, and `string`. `bool`, `char` and
+    /// `unit` are deliberately excluded — ordering them is not meaningful
+    /// for `min`/`max`/`clamp`.
+    fn is_orderable_primitive(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Primitive(
+                PrimitiveType::Int
+                    | PrimitiveType::I8
+                    | PrimitiveType::U8
+                    | PrimitiveType::I16
+                    | PrimitiveType::U16
+                    | PrimitiveType::I32
+                    | PrimitiveType::U32
+                    | PrimitiveType::I64
+                    | PrimitiveType::U64
+                    | PrimitiveType::Float
+                    | PrimitiveType::String
+            )
+        )
     }
 
     /// Resolve a bound name to a proto TypeId by searching the symbol table

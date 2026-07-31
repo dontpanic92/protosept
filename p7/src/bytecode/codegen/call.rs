@@ -296,7 +296,16 @@ impl Generator {
 
         self.push_typed_argument_list(ordered_exprs, &function_def.params, base.line, base.col)?;
 
-        self.builder.call(symbol_id);
+        // A monomorphized *intrinsic* generic (e.g. `min<float>`) has no
+        // generated body — the concrete instantiation exists only to carry the
+        // substituted signature. Lower it to the host intrinsic directly,
+        // mirroring the non-generic intrinsic path in `generate_simple_call`.
+        if let Some(intrinsic_name) = &function_def.intrinsic_name {
+            let string_id = self.add_string_constant(intrinsic_name);
+            self.builder.call_host_function(string_id);
+        } else {
+            self.builder.call(symbol_id);
+        }
         Ok(ret_type)
     }
 
@@ -1848,6 +1857,23 @@ impl Generator {
 
         let function_def = self.symbol_table.get_function(func_id).clone();
 
+        // A generic function called without explicit type arguments
+        // (`min(a, b)` rather than `min<float>(a, b)`). Infer the type
+        // arguments from the argument expressions, then re-dispatch through
+        // the monomorphizing path. See `infer_type_args_from_arguments` for
+        // the (deliberately narrow) set of signatures this supports.
+        if !function_def.type_parameters.is_empty() {
+            return self.generate_inferred_generic_call(
+                symbol_id,
+                func_id,
+                &function_def,
+                call_name,
+                arguments,
+                call_line,
+                call_col,
+            );
+        }
+
         let ordered_exprs = self.process_arguments(
             &call_name,
             call_line,
@@ -1870,6 +1896,151 @@ impl Generator {
         }
 
         Ok(function_def.return_type.clone())
+    }
+
+    /// Generate a call to a generic function that was written **without**
+    /// explicit type arguments (`min(a, b)` rather than `min<float>(a, b)`),
+    /// inferring the type arguments from the argument expressions.
+    ///
+    /// Inference here is deliberately narrow: it only applies when every
+    /// declared parameter type is a *bare type-parameter name* (the
+    /// `fn min<T: Ord>(a: T, b: T) -> T` shape). That covers the builtin
+    /// ordering/‌math generics without pulling a general unifier into codegen,
+    /// and it means no contextual coercion is lost — a bare type parameter
+    /// imposes no expected type on its argument, so emitting the argument
+    /// with no expected type and reading back its natural type is exact.
+    ///
+    /// Anything more structural (`fn f<T>(xs: array<T>)`) still requires an
+    /// explicit turbofish, and says so in the error.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_inferred_generic_call(
+        &mut self,
+        symbol_id: SymbolId,
+        func_id: u32,
+        function_def: &crate::semantic::Function,
+        call_name: String,
+        arguments: CallArgs,
+        call_line: usize,
+        call_col: usize,
+    ) -> SaResult<Type> {
+        let Some(generic_param_types) = function_def.generic_param_types.as_ref() else {
+            return Err(SemanticError::TypeMismatch {
+                lhs: format!("generic function '{}'", call_name),
+                rhs: "missing generic parameter types".to_string(),
+                pos: SourcePos::at(call_line, call_col),
+            });
+        };
+
+        // Map each parameter position to the type-parameter name it names
+        // directly, bailing out (with a turbofish hint) on any other shape.
+        let mut param_slots: Vec<InternedString> = Vec::with_capacity(generic_param_types.len());
+        for parsed in generic_param_types.iter() {
+            let crate::ast::Type::Identifier(ident) = parsed else {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            };
+            if !function_def.type_parameters.contains(&ident.name) {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            }
+            param_slots.push(ident.name.clone());
+        }
+
+        let ordered_exprs = self.process_arguments(
+            &call_name,
+            call_line,
+            call_col,
+            arguments,
+            &function_def.param_names,
+            &function_def.param_defaults,
+        )?;
+
+        if ordered_exprs.len() != param_slots.len() {
+            return Err(SemanticError::TypeMismatch {
+                lhs: format!("{} args expected", param_slots.len()),
+                rhs: format!("{} provided", ordered_exprs.len()),
+                pos: SourcePos::at(call_line, call_col),
+            });
+        }
+
+        // Emit the arguments (order matters: they must sit on the stack below
+        // the call) and record each one's natural type as we go.
+        let mut bindings: std::collections::HashMap<InternedString, Type> =
+            std::collections::HashMap::new();
+        for (expr, slot) in ordered_exprs.into_iter().zip(param_slots.iter()) {
+            let move_info = self.compute_move_info(&expr);
+            let arg_ty = self.generate_expression_with_expected_type(expr, None)?;
+            if let Some((id, is_param)) = move_info {
+                if is_param {
+                    self.mark_param_moved(id);
+                } else {
+                    self.mark_variable_moved(id);
+                }
+            }
+
+            match bindings.get(slot) {
+                None => {
+                    bindings.insert(slot.clone(), arg_ty);
+                }
+                Some(bound) if *bound == arg_ty => {}
+                Some(bound) => {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: format!(
+                            "type parameter '{}' of '{}' already inferred as {}",
+                            slot,
+                            call_name,
+                            self.type_to_string(bound)
+                        ),
+                        rhs: format!("argument of type {}", self.type_to_string(&arg_ty)),
+                        pos: SourcePos::at(call_line, call_col),
+                    });
+                }
+            }
+        }
+
+        // Every type parameter must have been pinned by some argument.
+        let mut type_args: Vec<Type> = Vec::with_capacity(function_def.type_parameters.len());
+        for name in function_def.type_parameters.iter() {
+            let Some(ty) = bindings.get(name) else {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            };
+            type_args.push(ty.clone());
+        }
+
+        // Monomorphize only emits metadata (and queues body generation), so
+        // it is safe to run after the arguments have already been emitted.
+        let (_addr, mono_func_id, mono_symbol_id) =
+            self.monomorphize_function(func_id, type_args, &call_name, call_line, call_col)?;
+
+        let mono_def = self.symbol_table.get_function(mono_func_id).clone();
+        if let Some(intrinsic_name) = &mono_def.intrinsic_name {
+            let string_id = self.add_string_constant(intrinsic_name);
+            self.builder.call_host_function(string_id);
+        } else {
+            let _ = symbol_id;
+            self.builder.call(mono_symbol_id);
+        }
+        Ok(mono_def.return_type.clone())
+    }
+
+    fn explicit_type_args_required(
+        call_name: &str,
+        call_line: usize,
+        call_col: usize,
+    ) -> SemanticError {
+        SemanticError::TypeMismatch {
+            lhs: format!("generic function '{}'", call_name),
+            rhs: format!(
+                "type arguments could not be inferred; call it with explicit \
+                 type arguments, e.g. `{}<int>(...)`",
+                call_name
+            ),
+            pos: SourcePos::at(call_line, call_col),
+        }
     }
 
     /// Tries to generate a cross-module static method call or enum variant construction.

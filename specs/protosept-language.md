@@ -1272,6 +1272,14 @@ A type `T` satisfies `Copy` iff:
 
 Listing `Copy` in a struct/enum conformance when the structural-copyable requirement is not met is ERROR.
 
+**Implementation note (v1).** `Copy` is declared in the bundled `builtin`
+package as a **marker proto with no methods** (`pub proto Copy {}`) rather than
+with the default `copy()` method shown above — protos do not carry default
+method bodies in v1. Opting in (`struct[Copy] Rect(...)`) is what flips
+`is_copy_treated`, and explicit copying is spelled `copy(x)` (§6.4) or
+`structural_copy(x)` (§6.2). The conformance travels with the type across
+module imports.
+
 ### 6.4 Explicit copying: `copy(x)`
 
 `copy(x)` is the explicit copying operation.
@@ -1384,6 +1392,36 @@ Types that do NOT satisfy `Send`:
 - Any type transitively containing `box<...>` or `ref<...>`
 
 `Send` is primarily used by the Threading extension (§22), but is always available in the core language.
+
+---
+
+### 6.6 The `Ord` static proto
+
+`Ord` is a built-in **static proto** indicating a total order over values of the type.
+It is the bound carried by the builtin `min`, `max` and `clamp` functions.
+
+Types satisfying `Ord` (`T: Ord`) in v1:
+- `int` and the fixed-width integer types (`i8`/`u8`/`i16`/`u16`/`i32`/`u32`/`i64`/`u64`)
+- `float`
+- `string` (lexicographic byte order)
+- User-defined `struct`/`enum` that explicitly declare conformance and implement
+  `fn cmp(ref self, other: ref<Self>) -> int` (negative / zero / positive)
+
+Types that do NOT satisfy `Ord`:
+- `bool`, `char`, `unit` — ordering these is not meaningful for `min`/`max`/`clamp`
+- `array<T>`, `box<T>`, `ref<T>`, function types
+- User-defined types without an explicit conformance declaration
+
+```p7
+let scale = min(avail_w / native_w, avail_h / native_h);   // float
+let idx   = clamp(cursor, 0, count - 1);                   // int
+```
+
+Type arguments are inferred here: a generic call whose parameters are all bare
+type-parameter names (the `fn min<T: Ord>(a: T, b: T) -> T` shape) does not need
+a turbofish. The explicit form `min<float>(a, b)` remains valid, and is still
+*required* for structural signatures such as `fn first<T>(xs: array<T>) -> T`
+(§20.2).
 
 ---
 
@@ -3937,6 +3975,15 @@ Rules:
   - Inference uses argument types and the expected type (if available).
   - If a unique instantiation can be determined, the call is accepted.
   - If multiple instantiations are possible or none can be determined, it is an ERROR. The compiler MUST report: "cannot infer type arguments for `name`; explicit type arguments required."
+
+**v1 inference scope (normative).** The implemented subset infers type arguments
+only when *every* declared parameter type is a bare type-parameter name — the
+`fn min<T: Ord>(a: T, b: T) -> T` shape. Each argument is typed naturally and
+pins its type parameter; a second argument binding the same parameter to a
+different type is an ERROR. Structural parameter types (`array<T>`, `box<T>`,
+`?T`, …) are NOT unified in v1 and require an explicit type argument list.
+Declared bounds are checked against the inferred arguments exactly as they are
+against explicit ones.
 
 Examples:
 ```p7

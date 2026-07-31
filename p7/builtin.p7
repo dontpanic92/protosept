@@ -20,6 +20,20 @@ proto Eq {
     fn eq(ref self, other: ref<Eq>) -> bool;
 }
 
+// Marker proto (no methods): opts a struct or enum into *copy* semantics at
+// value-flow sites instead of the default move (§6.3). Primitives, `ref<T>`,
+// `box<T>` and `handle<T>` are copy-treated already; small value aggregates
+// such as geometry and colour types declare `struct[Copy] Rect(...)` so they
+// can be passed by value more than once without tripping `UseAfterMove`.
+pub proto Copy {}
+
+// Total ordering. Satisfied implicitly by the orderable primitives
+// (`int`, `float`, `string`) and by any user type declaring conformance.
+// Used as the bound on `min` / `max` / `clamp`.
+pub proto Ord {
+    fn cmp(ref self, other: ref<Self>) -> int;
+}
+
 pub proto BitAnd {
     fn bitand(ref self, rhs: Self) -> Self;
 }
@@ -279,17 +293,17 @@ pub struct[Iterable<RangeInclIter>] RangeIncl(pub start: int, pub end: int) {
 @intrinsic(name="builtin.entry_script_dir")
 pub fn __entry_script_dir__() -> ?string;
 
-// Return the smaller of two integers.
+// Return the smaller of two orderable values (`int`, `float`, `string`).
 @intrinsic(name="builtin.min")
-pub fn min(a: int, b: int) -> int;
+pub fn min<T: Ord>(a: T, b: T) -> T;
 
-// Return the larger of two integers.
+// Return the larger of two orderable values (`int`, `float`, `string`).
 @intrinsic(name="builtin.max")
-pub fn max(a: int, b: int) -> int;
+pub fn max<T: Ord>(a: T, b: T) -> T;
 
-// Clamp value to [lo, hi] range.
+// Clamp value to the `[lo, hi]` range. Traps if `lo > hi`.
 @intrinsic(name="builtin.clamp")
-pub fn clamp(value: int, lo: int, hi: int) -> int;
+pub fn clamp<T: Ord>(value: T, lo: T, hi: T) -> T;
 
 // Trigonometric and square-root scalar math on floats. Angles are
 // in radians, matching `f32::sin`/`f32::cos`. `sqrt` of a negative
