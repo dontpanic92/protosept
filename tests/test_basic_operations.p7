@@ -11,8 +11,8 @@ fn sub(a: float, b: float) -> float {
 
 struct Vec2(
     secret: int = 42,
-    pub x: float = 0,
-    pub y: float = 0,
+    pub x: float = 0.0,
+    pub y: float = 0.0,
 );
 
 @test(expected_type = "float", expected_value = "1.21")

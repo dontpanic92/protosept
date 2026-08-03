@@ -52,6 +52,29 @@ impl Generator {
             return Ok(Type::Struct(base_type_id));
         }
 
+        // An imported generic must be instantiated by the module that declares
+        // it: its method bodies and field-default expressions name that
+        // module's symbols (`specs/language-gaps.md` #25/#28/#29).
+        if let Some(source) = base_struct.source_module.clone()
+            && source != self._current_module_path
+            && let Some(ty) = self.instantiate_foreign_generic_type(
+                &source,
+                &base_struct.qualified_name,
+                &type_args,
+                line,
+                col,
+            )?
+        {
+            self.symbol_table.monomorphization_cache.insert(
+                cache_key,
+                match ty {
+                    Type::Struct(id) | Type::Enum(id) => id,
+                    _ => unreachable!("foreign instantiation is a struct or enum"),
+                },
+            );
+            return Ok(ty);
+        }
+
         // Validate type parameter bounds
         self.check_type_param_bounds(
             &base_struct.type_parameters,
@@ -207,6 +230,28 @@ impl Generator {
             return Ok(Type::Enum(base_type_id));
         }
 
+        // See `monomorphize_struct`: an imported generic is instantiated by its
+        // defining module.
+        if let Some(source) = base_enum.source_module.clone()
+            && source != self._current_module_path
+            && let Some(ty) = self.instantiate_foreign_generic_type(
+                &source,
+                &base_enum.qualified_name,
+                &type_args,
+                line,
+                col,
+            )?
+        {
+            self.symbol_table.monomorphization_cache.insert(
+                cache_key,
+                match ty {
+                    Type::Struct(id) | Type::Enum(id) => id,
+                    _ => unreachable!("foreign instantiation is a struct or enum"),
+                },
+            );
+            return Ok(ty);
+        }
+
         // Validate type parameter bounds
         self.check_type_param_bounds(
             &base_enum.type_parameters,
@@ -302,6 +347,81 @@ impl Generator {
         Ok(Type::Enum(new_type_id))
     }
 
+    /// Request an instantiation of an imported generic type from its defining
+    /// module and import the result.
+    ///
+    /// Returns `None` when the module cannot be reached, so the caller falls
+    /// back to instantiating locally (which still works for a plain data type
+    /// with no methods and no defaults).
+    fn instantiate_foreign_generic_type(
+        &mut self,
+        source_module: &InternedString,
+        base_qualified_name: &InternedString,
+        type_args: &[Type],
+        line: usize,
+        col: usize,
+    ) -> SaResult<Option<Type>> {
+        let type_name = match base_qualified_name.rsplit_once('.') {
+            Some((_, last)) => InternedString::from(last),
+            None => base_qualified_name.clone(),
+        };
+
+        let instantiated_name = self.request_external_type_instantiation(
+            source_module,
+            &type_name,
+            type_args,
+            line,
+            col,
+        )?;
+
+        let module = self
+            .imported_modules
+            .get(source_module)
+            .cloned()
+            .ok_or_else(|| SemanticError::TypeNotFound {
+                name: instantiated_name.to_string(),
+                pos: SourcePos::at(line, col),
+            })?;
+
+        let Some((imported_type_id, qualified_name)) = module
+            .symbols
+            .first()
+            .and_then(|root| root.children.get(instantiated_name.as_str()).copied())
+            .and_then(|id| module.symbols.get(id as usize))
+            .and_then(|sym| match sym.kind {
+                SymbolKind::Type(type_id) => Some((type_id, sym.qualified_name.clone())),
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+
+        if let Some(existing) = self
+            .symbol_table
+            .find_symbol_by_qualified_name(&qualified_name)
+            && let SymbolKind::Type(existing_id) = existing.kind
+        {
+            return Ok(Some(self.type_from_type_id(existing_id)));
+        }
+
+        let mut type_map = std::collections::HashMap::new();
+        let new_type_id = self.import_type_from_module(&module, imported_type_id, &mut type_map)?;
+        self.symbol_table.insert_symbol_at_root(Symbol::new(
+            instantiated_name.clone(),
+            qualified_name,
+            SymbolKind::Type(new_type_id),
+        ));
+
+        Ok(Some(self.type_from_type_id(new_type_id)))
+    }
+
+    fn type_from_type_id(&self, type_id: TypeId) -> Type {
+        match self.symbol_table.get_type(type_id) {
+            TypeDefinition::Enum(_) => Type::Enum(type_id),
+            _ => Type::Struct(type_id),
+        }
+    }
+
     /// Give a monomorphized type a root-scope symbol under its mangled
     /// qualified name (`$root.Wrapper<int>`).
     ///
@@ -318,8 +438,17 @@ impl Generator {
         {
             return;
         }
+        // The symbol's *name* is the last path segment (`Wrapper<int>`), which
+        // is the key both `resolve_external_method` and the runtime's
+        // `resolve_external_symbol_id` split a `Type.method` external call on.
+        // Its qualified name stays fully qualified so `Self` substitution
+        // round-trips through `resolve_qualified_type_name`.
+        let short_name = match name.rsplit_once('.') {
+            Some((_, last)) => InternedString::from(last),
+            None => name.clone(),
+        };
         self.symbol_table.insert_symbol_at_root(Symbol::new(
-            name.clone(),
+            short_name,
             name.clone(),
             SymbolKind::Type(type_id),
         ));
@@ -396,11 +525,45 @@ impl Generator {
             Type::Struct(mono_type_id)
         };
 
+        self.materialize_methods(
+            &method_names,
+            base_symbol_id,
+            mono_symbol_id,
+            &mono_qualified_name,
+            &self_type,
+            type_args,
+            line,
+            col,
+        )?;
+
+        self.check_struct_conformance(mono_type_id, &conforming_to, &conforming_to_args, line, col)
+    }
+
+    /// Monomorphize `method_names` of a generic type at `type_args` and hang
+    /// each result off the instantiated type's symbol under its plain name.
+    ///
+    /// Two lookups depend on those children: the runtime vtable
+    /// (`build_vtable`) and `find_type_method` / `resolve_external_method`,
+    /// which address a method as `<type qualified name>.<method>`. The alias
+    /// carries a placeholder address that `patch_generic_aliases` copies from
+    /// the monomorphized symbol once its body has been generated.
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_methods(
+        &mut self,
+        method_names: &[InternedString],
+        base_symbol_id: u32,
+        mono_symbol_id: u32,
+        mono_qualified_name: &InternedString,
+        self_type: &Type,
+        type_args: &[Type],
+        line: usize,
+        col: usize,
+    ) -> SaResult<()> {
         for method_name in method_names {
             let Some(base_func_id) = self
                 .symbol_table
                 .get_symbol(base_symbol_id)
-                .and_then(|s| s.children.get(&method_name).copied())
+                .and_then(|s| s.children.get(method_name).copied())
                 .and_then(|id| self.symbol_table.get_symbol(id))
                 .and_then(|s| s.get_func_id())
             else {
@@ -408,20 +571,23 @@ impl Generator {
                 continue;
             };
 
+            if self
+                .symbol_table
+                .get_symbol(mono_symbol_id)
+                .is_some_and(|s| s.children.contains_key(method_name))
+            {
+                continue;
+            }
+
             let (_addr, mono_func_id, origin_symbol_id) = self.monomorphize_function_with_self(
                 base_func_id,
                 type_args.to_vec(),
                 Some(self_type.clone()),
-                &method_name,
+                method_name,
                 line,
                 col,
             )?;
 
-            // The vtable maps (type symbol, method name) → symbol, and
-            // `find_type_method` looks the method up by
-            // `<type qualified name>.<method>`, so the monomorphized body needs
-            // an alias under the instantiated type's name. Its address is
-            // patched from the origin symbol once the body is generated.
             let alias = Symbol::new(
                 method_name.clone(),
                 InternedString::from(format!("{}.{}", mono_qualified_name, method_name)),
@@ -434,8 +600,66 @@ impl Generator {
             self.generic_alias_symbols
                 .push((origin_symbol_id, alias_id));
         }
+        Ok(())
+    }
 
-        self.check_struct_conformance(mono_type_id, &conforming_to, &conforming_to_args, line, col)
+    /// Materialize *every* method of a monomorphized type, for an instantiation
+    /// requested by another module: the importer reaches methods by name
+    /// through `CallExternal`, so it is not enough to monomorphize the ones a
+    /// local call site happened to need.
+    ///
+    /// Methods carrying their *own* type parameters are skipped — those cannot
+    /// be instantiated without arguments from a call site.
+    pub(super) fn materialize_all_methods(
+        &mut self,
+        mono_type_id: TypeId,
+        base_type_id: TypeId,
+        type_args: &[Type],
+    ) -> SaResult<()> {
+        let (Some(base_symbol_id), Some(mono_symbol_id)) = (
+            self.symbol_table.find_symbol_for_type(base_type_id),
+            self.symbol_table.find_symbol_for_type(mono_type_id),
+        ) else {
+            return Ok(());
+        };
+
+        let mono_qualified_name = match self.symbol_table.get_type(mono_type_id) {
+            TypeDefinition::Struct(s) => s.qualified_name.clone(),
+            TypeDefinition::Enum(e) => e.qualified_name.clone(),
+            TypeDefinition::Proto(_) => return Ok(()),
+        };
+        let self_type = match self.symbol_table.get_type(mono_type_id) {
+            TypeDefinition::Enum(_) => Type::Enum(mono_type_id),
+            _ => Type::Struct(mono_type_id),
+        };
+
+        let method_names: Vec<InternedString> = self
+            .symbol_table
+            .get_symbol(base_symbol_id)
+            .map(|s| {
+                s.children
+                    .iter()
+                    .filter_map(|(name, id)| {
+                        let sym = self.symbol_table.get_symbol(*id)?;
+                        let func_id = sym.get_func_id()?;
+                        // Own type parameters are those beyond the type's.
+                        let func = self.symbol_table.get_function(func_id);
+                        (func.type_parameters.len() <= type_args.len()).then(|| name.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        self.materialize_methods(
+            &method_names,
+            base_symbol_id,
+            mono_symbol_id,
+            &mono_qualified_name,
+            &self_type,
+            type_args,
+            SYNTHETIC_LINE,
+            SYNTHETIC_COL,
+        )
     }
 
     /// Monomorphize a generic function with concrete type arguments

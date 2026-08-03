@@ -264,13 +264,15 @@ impl Generator {
             _ => {}
         }
 
-        // Allow implicit int -> float promotion (spec §15.1.2)
-        // Note: float -> int requires explicit conversion, not allowed implicitly
-        if let (Type::Primitive(PrimitiveType::Int), Type::Primitive(PrimitiveType::Float)) =
-            (actual, expected)
-        {
-            return true;
-        }
+        // NOTE: there is deliberately no implicit `int -> float` arm here.
+        // Spec §15.1.2 permits that promotion only "in arithmetic/comparison",
+        // which is implemented in `expression/operations.rs` and *does* convert.
+        // Accepting it at checking sites (annotated bindings, arguments, struct
+        // fields, array elements) used to be allowed here while codegen emitted
+        // the integer unchanged, so a raw `Data::Int` reached a `float` slot and
+        // failed later at whatever first inspected it
+        // (`display.float expected float, found Int(3)`). Everywhere else an
+        // explicit `x as float` is required.
 
         // Allow implicit `T -> ?T` widening at checking/expected-type sites (spec §3.5/§15.2).
         // Non-nullable values may flow into a nullable expected type when the inner type

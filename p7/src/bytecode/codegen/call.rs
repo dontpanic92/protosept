@@ -223,6 +223,58 @@ impl Generator {
         self.generate_simple_call(call_name, arguments, call_line, call_col)
     }
 
+    /// `lib.Wrapper<int>(41)` — construct an imported generic *type*.
+    ///
+    /// Returns `None` when `<module>.<field>` does not name a type, so the
+    /// caller can fall through to the generic-*function* request path. Without
+    /// this the qualifier was always read as a function and the diagnostic was
+    /// the misleading `Function not found: Wrapper<int>`
+    /// (`specs/language-gaps.md` #29).
+    fn try_generate_qualified_generic_type_construction(
+        &mut self,
+        module_ident: &Identifier,
+        field: &Identifier,
+        type_args: &[crate::ast::Type],
+        arguments: &CallArgs,
+    ) -> SaResult<Option<Type>> {
+        let qualified = InternedString::from(format!("{}.{}", module_ident.name, field.name));
+        if self
+            .resolve_qualified_type_name(&qualified, field.line, field.col)
+            .is_err()
+        {
+            return Ok(None);
+        }
+
+        let base = Identifier {
+            name: qualified,
+            line: field.line,
+            col: field.col,
+        };
+        let parsed_type = crate::ast::Type::Generic {
+            base: base.clone(),
+            type_args: type_args.to_vec(),
+        };
+        let ty = self.get_semantic_type(&parsed_type)?;
+        let Type::Struct(struct_type_id) = ty else {
+            // Generic enums are reached as `lib.Opt<int>.Just(..)`, a field
+            // access over this expression rather than a call of it.
+            return Ok(None);
+        };
+
+        let callee = Expression::GenericInstantiation {
+            base,
+            type_args: type_args.to_vec(),
+        };
+        let result = self.generate_struct_from_call(
+            FunctionCall {
+                callee: Box::new(callee),
+                arguments: arguments.clone(),
+            },
+            struct_type_id,
+        )?;
+        Ok(Some(result))
+    }
+
     /// Handles a turbofish reached through a qualified path:
     /// `lib.identity<int>(4)` (cross-module generic function) or
     /// `holder.pick<int>(7)` (generic method, local or imported).
@@ -242,6 +294,16 @@ impl Generator {
         if let Expression::Identifier(ident) = object
             && let Some(module_path) = self.module_path_for_identifier(ident)
         {
+            // `lib.Wrapper<int>(..)` names an imported *type*, not a generic
+            // function. It resolves exactly as it does in type position
+            // (`fn take(w: lib.Wrapper<int>)`), which imports the base
+            // declaration and monomorphizes it; construction is then ordinary.
+            if let Some(result) = self.try_generate_qualified_generic_type_construction(
+                ident, field, type_args, &arguments,
+            )? {
+                return Ok(result);
+            }
+
             return self.generate_external_generic_function_call(
                 &module_path,
                 None,
@@ -806,6 +868,62 @@ impl Generator {
             return Ok(result);
         }
 
+        // Case 1b: static method or variant on an *imported* generic type,
+        // `lib.Wrapper<int>.make(..)`. Request the instantiation, then reach it
+        // through the ordinary cross-module static path — the instantiation is
+        // exported from its defining module under the name `Wrapper<int>`.
+        if let Expression::QualifiedGenericInstantiation {
+            object: module_expr,
+            field: type_field,
+            type_args,
+        } = object.as_ref()
+            && let Expression::Identifier(module_ident) = module_expr.as_ref()
+            && self.module_path_for_identifier(module_ident).is_some()
+        {
+            let qualified =
+                InternedString::from(format!("{}.{}", module_ident.name, type_field.name));
+            if self
+                .resolve_qualified_type_name(&qualified, type_field.line, type_field.col)
+                .is_ok()
+            {
+                let parsed_type = crate::ast::Type::Generic {
+                    base: Identifier {
+                        name: qualified,
+                        line: type_field.line,
+                        col: type_field.col,
+                    },
+                    type_args: type_args.clone(),
+                };
+                let instantiated = self.get_semantic_type(&parsed_type)?;
+                let instantiated_name = match instantiated {
+                    Type::Struct(id) | Type::Enum(id) => match self.symbol_table.get_type(id) {
+                        TypeDefinition::Struct(s) => {
+                            Some(Self::last_path_segment(&s.qualified_name))
+                        }
+                        TypeDefinition::Enum(e) => Some(Self::last_path_segment(&e.qualified_name)),
+                        TypeDefinition::Proto(_) => None,
+                    },
+                    _ => None,
+                };
+                if let Some(instantiated_name) = instantiated_name {
+                    let type_ident = Identifier {
+                        name: instantiated_name,
+                        line: type_field.line,
+                        col: type_field.col,
+                    };
+                    if let Some(result) = self.try_generate_cross_module_static_call(
+                        module_ident,
+                        &type_ident,
+                        field,
+                        callee_expr.clone(),
+                        arguments.clone(),
+                    )? {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+
         // Case 2: Module member call like `module.func(...)`
         // When identifier is also a local variable, only skip module lookup if the
         // field name is a valid method on the variable's type (prefer instance methods).
@@ -894,7 +1012,15 @@ impl Generator {
         callee_expr: Expression,
         arguments: CallArgs,
     ) -> SaResult<Option<Type>> {
-        if self.symbol_table.find_type_in_scope(&base.name).is_none() {
+        if base.name.contains('.') {
+            // Imported generic type reached as `lib.Wrapper<int>.member(..)`.
+            if self
+                .resolve_qualified_type_name(&base.name, base.line, base.col)
+                .is_err()
+            {
+                return Ok(None);
+            }
+        } else if self.symbol_table.find_type_in_scope(&base.name).is_none() {
             return Ok(None);
         }
 

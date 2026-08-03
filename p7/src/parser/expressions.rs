@@ -62,17 +62,18 @@ impl Parser {
                 break;
             }
 
-            // Turbofish after a qualified path: `lib.identity<int>(4)`.
+            // Turbofish after a qualified path: `lib.identity<int>(4)` or
+            // `lib.Wrapper<int>.make(..)`.
             // Only committed when the type arguments are immediately followed
-            // by `(`, so an ordinary comparison such as `h.n < n` is still
-            // parsed as a comparison.
+            // by `(` or `.`, so an ordinary comparison such as `h.n < n` is
+            // still parsed as a comparison.
             if let Expression::FieldAccess { object, field } = &expression
                 && self.peek_match(TokenType::LessThan)
                 && Self::is_qualified_path(object)
             {
                 let saved_pos = self.position;
                 if let Ok(type_args) = self.try_parse_type_arguments() {
-                    if self.peek_match(TokenType::OpenParen) {
+                    if self.peek_match(TokenType::OpenParen) || self.peek_match(TokenType::Dot) {
                         expression = Expression::QualifiedGenericInstantiation {
                             object: object.clone(),
                             field: field.clone(),

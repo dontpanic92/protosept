@@ -58,9 +58,183 @@ impl GenericRequest {
     }
 }
 
+/// One *type* instantiation an importer needs from a module.
+///
+/// Distinct from `GenericRequest`: a generic type's methods and field-default
+/// thunks must be compiled in the module that declares them (they name that
+/// module's symbols — the same constraint behind #25/#28), so the importer
+/// cannot monomorphize an imported generic locally. It requests the
+/// instantiation instead and then imports the resulting concrete type.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::bytecode) struct GenericTypeRequest {
+    /// Last path segment of the generic's name, e.g. `Wrapper`.
+    pub(super) type_name: InternedString,
+    /// Type arguments rendered in the *defining* module's namespace.
+    pub(super) type_args: Vec<ParsedType>,
+    /// `Wrapper<int>` — also the root-scope symbol name the instantiation is
+    /// exported under, which is what `CallExternal` splits `Type.method` on.
+    pub(super) key: String,
+}
+
+impl GenericTypeRequest {
+    pub(super) fn make_key(type_name: &InternedString, type_args: &[ParsedType]) -> String {
+        let args = type_args
+            .iter()
+            .map(|t| t.get_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{}<{}>", type_name, args)
+    }
+}
+
 impl Generator {
-    /// Ensure `module_path` exports an instantiation of `func_name` at
-    /// `type_args`, recompiling it if this is a new request. Returns the
+    /// Ensure `module_path` exports an instantiation of the generic type
+    /// `type_name` at `type_args`, recompiling it if this is a new request.
+    /// Returns the root-scope symbol name of the instantiation (`Wrapper<int>`).
+    pub(super) fn request_external_type_instantiation(
+        &mut self,
+        module_path: &InternedString,
+        type_name: &InternedString,
+        type_args: &[Type],
+        line: usize,
+        col: usize,
+    ) -> SaResult<InternedString> {
+        let parsed_args: Vec<ParsedType> = type_args
+            .iter()
+            .map(|ty| self.type_to_parsed_type(ty))
+            .collect();
+        let key = GenericTypeRequest::make_key(type_name, &parsed_args);
+
+        if self
+            .imported_modules
+            .get(module_path)
+            .and_then(|m| m.symbols.first())
+            .is_some_and(|root| root.children.contains_key(key.as_str()))
+        {
+            return Ok(InternedString::from(key.as_str()));
+        }
+
+        if self.compiling_modules.borrow().contains(module_path) {
+            return Err(SemanticError::Other(format!(
+                "Cannot instantiate '{}' from '{}' while that module is still being compiled (cyclic generic instantiation)",
+                key, module_path
+            )));
+        }
+
+        {
+            let mut registry = self.generic_type_requests.borrow_mut();
+            let entry = registry.entry(module_path.clone()).or_default();
+            if !entry.iter().any(|r| r.key == key) {
+                entry.push(GenericTypeRequest {
+                    type_name: type_name.clone(),
+                    type_args: parsed_args,
+                    key: key.clone(),
+                });
+            }
+        }
+
+        let source = self
+            .module_provider
+            .load_module(module_path)
+            .ok_or_else(|| {
+                SemanticError::Other(format!(
+                    "Module '{}' not found while instantiating '{}'",
+                    module_path, key
+                ))
+            })?;
+
+        self.compiled_module_cache_remove(module_path);
+        let recompiled = self.compile_module(module_path, source)?;
+        let exported = recompiled
+            .symbols
+            .first()
+            .is_some_and(|root| root.children.contains_key(key.as_str()));
+        self.imported_modules
+            .insert(module_path.clone(), recompiled);
+
+        if !exported {
+            return Err(SemanticError::TypeMismatch {
+                lhs: format!("generic type '{}' in module '{}'", key, module_path),
+                rhs: "could not be instantiated".to_string(),
+                pos: SourcePos::at(line, col),
+            });
+        }
+
+        Ok(InternedString::from(key.as_str()))
+    }
+
+    /// Fulfil every *type* instantiation requested of the module currently
+    /// being compiled. Runs before the function requests, which may name the
+    /// instantiated types.
+    pub(super) fn fulfil_generic_type_requests(&mut self) -> SaResult<()> {
+        let requests = self
+            .generic_type_requests
+            .borrow()
+            .get(&self._current_module_path)
+            .cloned()
+            .unwrap_or_default();
+
+        for request in requests {
+            let Some(base_type_id) = self
+                .symbol_table
+                .symbols
+                .first()
+                .and_then(|root| root.children.get(&request.type_name).copied())
+                .and_then(|id| self.symbol_table.get_symbol(id))
+                .and_then(|s| match s.kind {
+                    SymbolKind::Type(type_id) => Some(type_id),
+                    _ => None,
+                })
+            else {
+                return Err(SemanticError::TypeNotFound {
+                    name: request.type_name.to_string(),
+                    pos: SourcePos::at(super::SYNTHETIC_LINE, super::SYNTHETIC_COL),
+                });
+            };
+
+            let mut type_args = Vec::with_capacity(request.type_args.len());
+            for parsed in &request.type_args {
+                type_args.push(self.get_semantic_type(parsed)?);
+            }
+
+            let instantiated = match self.symbol_table.get_type(base_type_id) {
+                crate::semantic::TypeDefinition::Enum(_) => self.monomorphize_enum(
+                    base_type_id,
+                    type_args.clone(),
+                    &request.type_name,
+                    super::SYNTHETIC_LINE,
+                    super::SYNTHETIC_COL,
+                )?,
+                _ => self.monomorphize_struct(
+                    base_type_id,
+                    type_args.clone(),
+                    &request.type_name,
+                    super::SYNTHETIC_LINE,
+                    super::SYNTHETIC_COL,
+                )?,
+            };
+
+            let mono_type_id = match instantiated {
+                Type::Struct(id) | Type::Enum(id) => id,
+                other => {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: format!("instantiation of '{}'", request.key),
+                        rhs: other.to_string(),
+                        pos: SourcePos::at(super::SYNTHETIC_LINE, super::SYNTHETIC_COL),
+                    });
+                }
+            };
+
+            // The importer reaches these methods by name through
+            // `CallExternal`, so every method has to exist here — not just the
+            // ones a call site in *this* module happened to monomorphize.
+            self.materialize_all_methods(mono_type_id, base_type_id, &type_args)?;
+        }
+
+        Ok(())
+    }
+
+    /// Ensure `module_path` exports an instantiation of `func_name` at    /// `type_args`, recompiling it if this is a new request. Returns the
     /// root-scope symbol name of the monomorphized function.
     pub(super) fn request_external_instantiation(
         &mut self,

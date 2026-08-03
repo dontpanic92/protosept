@@ -169,6 +169,10 @@ pub struct Generator {
     // every generator in one compilation (see `xgeneric.rs`).
     pub(super) generic_requests:
         Rc<RefCell<HashMap<InternedString, Vec<xgeneric::GenericRequest>>>>,
+    /// Type instantiations importers need from each module, shared by every
+    /// generator in the compilation (see `xgeneric::GenericTypeRequest`).
+    pub(super) generic_type_requests:
+        Rc<RefCell<HashMap<InternedString, Vec<xgeneric::GenericTypeRequest>>>>,
     // Request key -> root-scope alias name, for the module being compiled.
     pub(super) generic_instantiations: HashMap<String, String>,
     // (monomorphized symbol id, root-scope alias id) pairs awaiting an address.
@@ -266,6 +270,7 @@ impl Generator {
             default_thunk_counter: 0,
             default_thunk_symbols: std::collections::HashMap::new(),
             generic_requests: Rc::new(RefCell::new(HashMap::new())),
+            generic_type_requests: Rc::new(RefCell::new(HashMap::new())),
             generic_instantiations: HashMap::new(),
             generic_alias_symbols: Vec::new(),
         };
@@ -628,6 +633,7 @@ impl Generator {
         }
         // Materialize the generic instantiations importers asked this module
         // for, before draining the monomorphization queue that they populate.
+        self.fulfil_generic_type_requests()?;
         self.fulfil_generic_requests()?;
 
         // Generate bytecode for all pending monomorphizations
@@ -1161,6 +1167,7 @@ impl Generator {
             self.compiling_modules.clone(),
             self.compiled_module_cache.clone(),
             self.generic_requests.clone(),
+            self.generic_type_requests.clone(),
         );
         let result = module_gen.generate(statements);
         self.compiling_modules.borrow_mut().remove(module_path);
@@ -1179,6 +1186,9 @@ impl Generator {
         compiling_modules: Rc<RefCell<std::collections::HashSet<InternedString>>>,
         compiled_module_cache: Rc<RefCell<HashMap<InternedString, Module>>>,
         generic_requests: Rc<RefCell<HashMap<InternedString, Vec<xgeneric::GenericRequest>>>>,
+        generic_type_requests: Rc<
+            RefCell<HashMap<InternedString, Vec<xgeneric::GenericTypeRequest>>>,
+        >,
     ) -> Self {
         // When compiling the builtin module itself, skip preloading builtins
         let is_builtin = *module_path == *"builtin";
@@ -1212,6 +1222,7 @@ impl Generator {
             default_thunk_counter: 0,
             default_thunk_symbols: std::collections::HashMap::new(),
             generic_requests,
+            generic_type_requests,
             generic_instantiations: HashMap::new(),
             generic_alias_symbols: Vec::new(),
         };
