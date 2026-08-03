@@ -4,7 +4,19 @@ use crate::errors::SourcePos;
 use crate::intern::InternedString;
 use crate::semantic::Type;
 
+use super::defaults::DefaultThunkRef;
 use super::{Generator, SaResult};
+
+/// One resolved argument position: either an expression written at the call
+/// site, or a reference to the default-value thunk compiled in the module that
+/// *declares* the parameter/field.
+///
+/// Splicing the default's AST into the caller instead (as this used to do) made
+/// it resolve in the caller's scope, which is `specs/language-gaps.md` #25.
+pub(crate) enum ArgSlot {
+    Provided(Expression),
+    Default(DefaultThunkRef),
+}
 
 impl Generator {
     /// Compute move info for an expression (identifier referring to non-Copy local/param).
@@ -34,7 +46,11 @@ impl Generator {
     }
 
     /// Process arguments (positional or named) and map them to parameters/fields.
-    /// Returns ordered expressions matching the parameter/field order.
+    /// Returns ordered slots matching the parameter/field order; an omitted
+    /// argument becomes a reference to the owning module's default thunk.
+    ///
+    /// `owner_module` is the module that declares the parameters — `None` for a
+    /// declaration in the module being compiled.
     pub(crate) fn process_arguments(
         &self,
         call_name: &str,
@@ -42,8 +58,21 @@ impl Generator {
         call_col: usize,
         arguments: Vec<(Option<Identifier>, Expression)>,
         param_names: &[InternedString],
-        param_defaults: &[Option<Expression>],
-    ) -> SaResult<Vec<Expression>> {
+        param_default_thunks: &[Option<InternedString>],
+        owner_module: Option<&InternedString>,
+    ) -> SaResult<Vec<ArgSlot>> {
+        let default_slot = |i: usize| -> Option<ArgSlot> {
+            param_default_thunks
+                .get(i)
+                .and_then(|o| o.clone())
+                .map(|name| {
+                    ArgSlot::Default(DefaultThunkRef {
+                        module_path: owner_module.cloned(),
+                        name,
+                    })
+                })
+        };
+
         let has_named = arguments.iter().any(|(n, _)| n.is_some());
         let has_positional = arguments.iter().any(|(n, _)| n.is_none());
 
@@ -54,7 +83,7 @@ impl Generator {
             });
         }
 
-        let mut ordered_exprs: Vec<Expression> = Vec::with_capacity(param_names.len());
+        let mut ordered_exprs: Vec<ArgSlot> = Vec::with_capacity(param_names.len());
 
         if has_named {
             // Named arguments: build a map and order by parameters
@@ -73,9 +102,9 @@ impl Generator {
             // For each parameter, use provided arg or default
             for (i, param_name) in param_names.iter().enumerate() {
                 if let Some(expr) = arg_map.remove(param_name) {
-                    ordered_exprs.push(expr);
-                } else if let Some(default_expr) = param_defaults.get(i).and_then(|o| o.clone()) {
-                    ordered_exprs.push(default_expr);
+                    ordered_exprs.push(ArgSlot::Provided(expr));
+                } else if let Some(slot) = default_slot(i) {
+                    ordered_exprs.push(slot);
                 } else {
                     return Err(SemanticError::MissingArgument {
                         param_name: param_name.to_string(),
@@ -102,13 +131,13 @@ impl Generator {
             }
 
             for (_name_opt, expr) in arguments.into_iter() {
-                ordered_exprs.push(expr);
+                ordered_exprs.push(ArgSlot::Provided(expr));
             }
 
             // Fill missing with defaults
             for i in ordered_exprs.len()..param_names.len() {
-                if let Some(default_expr) = param_defaults.get(i).and_then(|o| o.clone()) {
-                    ordered_exprs.push(default_expr);
+                if let Some(slot) = default_slot(i) {
+                    ordered_exprs.push(slot);
                 } else {
                     return Err(SemanticError::MissingArgument {
                         param_name: param_names[i].to_string(),
@@ -124,7 +153,7 @@ impl Generator {
 
     pub(crate) fn push_typed_argument_list(
         &mut self,
-        arguments: Vec<Expression>,
+        arguments: Vec<ArgSlot>,
         param_types: &[Type],
         call_line: usize,
         call_col: usize,
@@ -137,7 +166,17 @@ impl Generator {
             });
         }
 
-        for (expr, param_ty) in arguments.into_iter().zip(param_types.iter()) {
+        for (slot, param_ty) in arguments.into_iter().zip(param_types.iter()) {
+            let expr = match slot {
+                ArgSlot::Provided(expr) => expr,
+                ArgSlot::Default(thunk) => {
+                    // The thunk was type-checked against the declared type in
+                    // its own module, so its result needs no further coercion.
+                    self.emit_default_thunk_call(&thunk)?;
+                    continue;
+                }
+            };
+
             // Check if this expression involves a move (before consuming it)
             let move_info = self.compute_move_info(&expr);
 
@@ -204,7 +243,7 @@ impl Generator {
         call_col: usize,
         arguments: Vec<(Option<Identifier>, Expression)>,
         expected_count: usize,
-    ) -> SaResult<Vec<Expression>> {
+    ) -> SaResult<Vec<ArgSlot>> {
         let mut ordered_exprs = Vec::with_capacity(arguments.len());
         for (name_opt, expr) in arguments {
             if let Some(name) = name_opt {
@@ -213,7 +252,7 @@ impl Generator {
                     call_name, name.name, call_line, call_col
                 )));
             }
-            ordered_exprs.push(expr);
+            ordered_exprs.push(ArgSlot::Provided(expr));
         }
 
         if ordered_exprs.len() != expected_count {
@@ -261,7 +300,15 @@ mod tests {
                 Expression::IntegerLiteral(2),
             ),
         ];
-        let res = g.process_arguments("foo", 0, 0, args, &["a".into(), "b".into()], &[None, None]);
+        let res = g.process_arguments(
+            "foo",
+            0,
+            0,
+            args,
+            &["a".into(), "b".into()],
+            &[None, None],
+            None,
+        );
         assert!(matches!(
             res,
             Err(SemanticError::MixedNamedAndPositional { .. })
@@ -279,10 +326,12 @@ mod tests {
                 0,
                 args,
                 &["a".into(), "b".into()],
-                &[None, Some(Expression::IntegerLiteral(2))],
+                &[None, Some("$default$0$foo$1".into())],
+                None,
             )
             .unwrap();
         assert_eq!(res.len(), 2);
+        assert!(matches!(res[1], ArgSlot::Default(_)));
     }
 
     #[test]

@@ -116,6 +116,7 @@ impl Generator {
             fields: monomorphized_fields,
             field_visibility: base_struct.field_visibility.clone(),
             field_defaults: base_struct.field_defaults.clone(),
+            field_default_thunks: Vec::new(),
             attributes: base_struct.attributes.clone(),
             type_parameters: Vec::new(), // Monomorphized structs have no type parameters
             type_param_bounds: Vec::new(),
@@ -136,6 +137,34 @@ impl Generator {
         self.symbol_table
             .monomorphization_cache
             .insert(cache_key, new_type_id);
+
+        // Reserve a default thunk per defaulted field, now that the field
+        // types are concrete.
+        let field_types: Vec<Type> = match self.symbol_table.get_type(new_type_id) {
+            TypeDefinition::Struct(s) => s.fields.iter().map(|(_, ty)| ty.clone()).collect(),
+            _ => Vec::new(),
+        };
+        for (idx, default_expr) in base_struct.field_defaults.iter().enumerate() {
+            let Some(default_expr) = default_expr else {
+                continue;
+            };
+            let Some(expected_type) = field_types.get(idx).cloned() else {
+                continue;
+            };
+            let field_name = base_struct
+                .fields
+                .get(idx)
+                .map(|(name, _)| name.to_string())
+                .unwrap_or_else(|| idx.to_string());
+            self.reserve_default_thunk(
+                super::defaults::DefaultOwner::StructField(new_type_id),
+                idx,
+                default_expr.clone(),
+                expected_type,
+                format!("field '{}'", field_name),
+                SourcePos::at(line, col),
+            )?;
+        }
 
         Ok(Type::Struct(new_type_id))
     }
@@ -391,25 +420,6 @@ impl Generator {
             monomorphized_params.push(resolved_type);
         }
 
-        for (idx, default_expr) in base_func.param_defaults.iter().enumerate() {
-            if let Some(default_expr) = default_expr {
-                let Some(expected_type) = monomorphized_params.get(idx) else {
-                    continue;
-                };
-                let param_name = base_func
-                    .param_names
-                    .get(idx)
-                    .map(|name| name.to_string())
-                    .unwrap_or_else(|| idx.to_string());
-                self.validate_default_expression(
-                    default_expr.clone(),
-                    expected_type,
-                    &format!("parameter '{}'", param_name),
-                    SourcePos::at(line, col),
-                )?;
-            }
-        }
-
         // Substitute and resolve return type
         let monomorphized_return_type = if let Some(parsed_ret) = parsed_return_type {
             let substituted_parsed_type =
@@ -436,6 +446,7 @@ impl Generator {
             params: monomorphized_params.clone(),
             param_names: base_func.param_names.clone(),
             param_defaults: base_func.param_defaults.clone(),
+            param_default_thunks: Vec::new(),
             return_type: monomorphized_return_type,
             attributes: base_func.attributes.clone(),
             intrinsic_name: base_func.intrinsic_name.clone(),
@@ -449,6 +460,32 @@ impl Generator {
 
         // Add to function table
         let new_func_id = self.symbol_table.add_function(monomorphized_func.clone());
+
+        // Reserve a default thunk per defaulted parameter, now that the
+        // parameter types are concrete. The base generic's parameter types are
+        // placeholders, so this is the first point at which a default can be
+        // type-checked and compiled.
+        for (idx, default_expr) in base_func.param_defaults.iter().enumerate() {
+            let Some(default_expr) = default_expr else {
+                continue;
+            };
+            let Some(expected_type) = monomorphized_params.get(idx).cloned() else {
+                continue;
+            };
+            let param_name = base_func
+                .param_names
+                .get(idx)
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| idx.to_string());
+            self.reserve_default_thunk(
+                super::defaults::DefaultOwner::FunctionParam(new_func_id),
+                idx,
+                default_expr.clone(),
+                expected_type,
+                format!("parameter '{}'", param_name),
+                SourcePos::at(line, col),
+            )?;
+        }
 
         // Cache it
         self.symbol_table

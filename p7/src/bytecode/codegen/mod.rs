@@ -30,6 +30,7 @@ mod args;
 mod control_flow;
 pub(crate) use control_flow::LoopContext;
 mod call;
+mod defaults;
 mod enums;
 mod expression;
 mod helpers;
@@ -39,6 +40,7 @@ mod sam;
 mod statement;
 mod structs;
 mod type_check;
+mod xgeneric;
 
 use crate::errors::{SemanticError, SourcePos};
 
@@ -145,6 +147,21 @@ pub struct Generator {
     // Counter for synthesizing unique hidden-local names in `for-in` loops
     // (`$for_arr_N`, `$for_len_N`, `$for_i_N`).
     pub(super) for_in_counter: u32,
+    // Default expressions queued during declaration processing, compiled into
+    // thunks in pass 1c (see `defaults.rs`).
+    pub(in crate::bytecode) pending_defaults: Vec<defaults::PendingDefault>,
+    // Counter for synthesizing unique default-thunk names.
+    pub(super) default_thunk_counter: u32,
+    // Root-scope symbol id of each default thunk compiled in this module.
+    pub(super) default_thunk_symbols: std::collections::HashMap<InternedString, u32>,
+    // Instantiations importers have asked each module to materialize. Shared by
+    // every generator in one compilation (see `xgeneric.rs`).
+    pub(super) generic_requests:
+        Rc<RefCell<HashMap<InternedString, Vec<xgeneric::GenericRequest>>>>,
+    // Request key -> root-scope alias name, for the module being compiled.
+    pub(super) generic_instantiations: HashMap<String, String>,
+    // (monomorphized symbol id, root-scope alias id) pairs awaiting an address.
+    pub(super) generic_alias_symbols: Vec<(u32, u32)>,
 }
 
 impl Generator {
@@ -232,6 +249,12 @@ impl Generator {
             seen_foreign_type_tags: std::collections::HashMap::new(),
             sam_anon_counter: 0,
             for_in_counter: 0,
+            pending_defaults: Vec::new(),
+            default_thunk_counter: 0,
+            default_thunk_symbols: std::collections::HashMap::new(),
+            generic_requests: Rc::new(RefCell::new(HashMap::new())),
+            generic_instantiations: HashMap::new(),
+            generic_alias_symbols: Vec::new(),
         };
         if module_path.as_str() != "$root" {
             if let Some(root) = generator.symbol_table.symbols.get_mut(0) {
@@ -554,9 +577,12 @@ impl Generator {
                 PendingType::Proto { .. } => {}
             }
         }
-        // Pass 1c: Register module-level binding signatures (type, mutability, visibility)
-        // Skipped — already done above (Pass 1a-bis) so method bodies in Pass 1b see the bindings.
-        // (Initializers are still generated in Pass 3 below.)
+        // Pass 1c: compile the body of every default-value thunk. Deferred to
+        // here so a default may name a module-level binding (registered in
+        // pass 1a-bis) or an associated constant (registered in
+        // pass 1b-method-sigs) regardless of declaration order. See
+        // `defaults.rs`.
+        self.generate_default_thunks()?;
 
         // Pass 2: Generate function bodies
         for decl in function_decls {
@@ -587,6 +613,10 @@ impl Generator {
         for statement in other_statements {
             self.generate_statement(statement)?;
         }
+        // Materialize the generic instantiations importers asked this module
+        // for, before draining the monomorphization queue that they populate.
+        self.fulfil_generic_requests()?;
+
         // Generate bytecode for all pending monomorphizations
         // These were deferred to avoid inline generation during function bodies
         while !self.pending_monomorphizations.is_empty() {
@@ -646,6 +676,13 @@ impl Generator {
             }
         }
 
+        // Thunks reserved while generating bodies (nested function declarations
+        // and monomorphizations) are compiled last, so their bytecode never
+        // lands in the middle of another function.
+        self.generate_default_thunks()?;
+
+        self.patch_generic_aliases();
+
         let module_var_count = self.module_variables.len() as u32;
 
         Ok(Module {
@@ -654,13 +691,25 @@ impl Generator {
             functions: self.symbol_table.functions.clone(),
             types: self.symbol_table.types.clone(),
             string_constants: self.string_constants.clone(),
+            // Take the latest compiled copy of each import: a module can be
+            // recompiled after this generator first imported it, to materialize
+            // a generic instantiation requested elsewhere in the program.
             imported_modules: std::mem::take(&mut self.imported_modules)
                 .into_iter()
-                .map(|(k, v)| (k.to_string(), Box::new(v)))
+                .map(|(k, v)| {
+                    let latest = self
+                        .compiled_module_cache
+                        .borrow()
+                        .get(&k)
+                        .cloned()
+                        .unwrap_or(v);
+                    (k.to_string(), Box::new(latest))
+                })
                 .collect(),
             module_var_count,
             module_init_address,
             module_variables: self.module_variables.clone(),
+            generic_instantiations: std::mem::take(&mut self.generic_instantiations),
             decoded_instructions: Vec::new(),
             byte_to_instruction: std::collections::HashMap::new(),
             instruction_to_byte: Vec::new(),
@@ -777,57 +826,20 @@ impl Generator {
         Ok(())
     }
 
-    pub(super) fn validate_default_expression(
-        &mut self,
-        expression: Expression,
-        expected_type: &Type,
-        context: &str,
-        pos: Option<SourcePos>,
-    ) -> SaResult<()> {
-        let saved_builder = std::mem::replace(&mut self.builder, ByteCodeBuilder::new());
-        let saved_string_constants = std::mem::take(&mut self.string_constants);
-        let saved_string_constant_ids = std::mem::take(&mut self.string_constant_ids);
-        let saved_local_scope = self.local_scope.take();
-        let saved_moved_variables = std::mem::take(&mut self.moved_variables);
-        let saved_moved_params = std::mem::take(&mut self.moved_params);
-        let saved_pending_monomorphizations = std::mem::take(&mut self.pending_monomorphizations);
-
-        self.local_scope = Some(LocalSymbolScope::new(Vec::new()));
-        let result = self.generate_expression_with_expected_type(expression, Some(expected_type));
-
-        self.builder = saved_builder;
-        self.string_constants = saved_string_constants;
-        self.string_constant_ids = saved_string_constant_ids;
-        self.local_scope = saved_local_scope;
-        self.moved_variables = saved_moved_variables;
-        self.moved_params = saved_moved_params;
-        self.pending_monomorphizations = saved_pending_monomorphizations;
-
-        let inferred_type = result?;
-        if !self.types_compatible(&inferred_type, expected_type) {
-            return Err(SemanticError::TypeMismatch {
-                lhs: format!("{} default type {}", context, inferred_type.to_string()),
-                rhs: format!("expected {}", expected_type.to_string()),
-                pos,
-            });
-        }
-
-        Ok(())
-    }
-
+    /// Reject a default expression that cannot be lowered at all. Full checking
+    /// happens when the default's thunk is compiled in pass 1c (`defaults.rs`).
     fn validate_parameter_defaults(
         &mut self,
         params: &[Variable],
         declarations: &[crate::ast::Parameter],
     ) -> SaResult<()> {
         for (param, declaration) in params.iter().zip(declarations.iter()) {
-            if let Some(default_expr) = &declaration.default_value {
-                self.validate_default_expression(
-                    default_expr.clone(),
-                    &param.ty,
-                    &format!("parameter '{}'", param.name),
-                    declaration.name.pos(),
-                )?;
+            if declaration.default_value.is_some() && self.type_contains_ref(&param.ty) {
+                return Err(SemanticError::Other(format!(
+                    "Parameter '{}' cannot have a default value: '{}' is a non-escapable ref type",
+                    param.name,
+                    self.type_to_string(&param.ty)
+                )));
             }
         }
 
@@ -1067,6 +1079,12 @@ impl Generator {
         }
     }
 
+    /// Drop a module's cached compilation so the next `compile_module` rebuilds
+    /// it (used when a new generic instantiation must be materialized in it).
+    pub(super) fn compiled_module_cache_remove(&self, module_path: &InternedString) {
+        self.compiled_module_cache.borrow_mut().remove(module_path);
+    }
+
     /// Helper method to compile an imported module
     pub(super) fn compile_module(&mut self, module_path: &str, source: String) -> SaResult<Module> {
         // Cycle detection
@@ -1116,6 +1134,7 @@ impl Generator {
             InternedString::from(module_path),
             self.compiling_modules.clone(),
             self.compiled_module_cache.clone(),
+            self.generic_requests.clone(),
         );
         let result = module_gen.generate(statements);
         self.compiling_modules.borrow_mut().remove(module_path);
@@ -1133,6 +1152,7 @@ impl Generator {
         module_path: InternedString,
         compiling_modules: Rc<RefCell<std::collections::HashSet<InternedString>>>,
         compiled_module_cache: Rc<RefCell<HashMap<InternedString, Module>>>,
+        generic_requests: Rc<RefCell<HashMap<InternedString, Vec<xgeneric::GenericRequest>>>>,
     ) -> Self {
         // When compiling the builtin module itself, skip preloading builtins
         let is_builtin = *module_path == *"builtin";
@@ -1160,6 +1180,12 @@ impl Generator {
             seen_foreign_type_tags: std::collections::HashMap::new(),
             sam_anon_counter: 0,
             for_in_counter: 0,
+            pending_defaults: Vec::new(),
+            default_thunk_counter: 0,
+            default_thunk_symbols: std::collections::HashMap::new(),
+            generic_requests,
+            generic_instantiations: HashMap::new(),
+            generic_alias_symbols: Vec::new(),
         };
         // Override root module metadata with this module_path
         if let Some(root) = generator.symbol_table.symbols.get_mut(0) {
@@ -1327,6 +1353,7 @@ impl Generator {
             params: params.iter().map(|var| var.ty.clone()).collect(),
             param_names: params.iter().map(|var| var.name.clone()).collect(),
             param_defaults: param_defaults.clone(),
+            param_default_thunks: Vec::new(),
             return_type: return_type.clone(),
             attributes: declaration.attributes.clone(),
             intrinsic_name: intrinsic_name.clone(),
@@ -1343,6 +1370,7 @@ impl Generator {
         };
 
         let func_id = self.symbol_table.add_function(ty);
+        self.reserve_parameter_default_thunks(func_id, &declaration.parameters)?;
 
         // Use a placeholder address; will be patched in generate_function_body
         let symbol = Symbol::new(
@@ -1597,6 +1625,7 @@ impl Generator {
             params: params.iter().map(|var| var.ty.clone()).collect(),
             param_names: params.iter().map(|var| var.name.clone()).collect(),
             param_defaults: param_defaults.clone(),
+            param_default_thunks: Vec::new(),
             return_type: return_type.clone(),
             attributes: declaration.attributes.clone(),
             intrinsic_name: intrinsic_name.clone(),
@@ -1613,6 +1642,7 @@ impl Generator {
         };
 
         let func_id = self.symbol_table.add_function(ty);
+        self.reserve_parameter_default_thunks(func_id, &declaration.parameters)?;
 
         // For generic functions, use placeholder address (no bytecode generated)
         // For non-generic functions, capture the address where body generation will start

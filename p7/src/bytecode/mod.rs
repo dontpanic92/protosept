@@ -324,6 +324,14 @@ pub struct Module {
     pub module_init_address: Option<u32>,
     /// Exported module-level variable metadata (for cross-module access)
     pub module_variables: Vec<codegen::ModuleVariable>,
+    /// Generic instantiations this module was asked to materialize on behalf of
+    /// an importer, keyed by request key (`identity<int>` /
+    /// `Holder.pick<int>`) and mapping to the root-scope symbol name of the
+    /// monomorphized function. A generic's body must be compiled in the module
+    /// that declares it, so the importer requests an instantiation here rather
+    /// than regenerating the body in its own scope.
+    #[serde(default)]
+    pub generic_instantiations: HashMap<String, String>,
     /// Runtime-only decoded instruction cache. Not serialized; rebuilt before execution.
     #[serde(skip)]
     pub decoded_instructions: Vec<Instruction>,

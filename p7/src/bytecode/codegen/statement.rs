@@ -834,6 +834,7 @@ impl Generator {
             fields: Vec::new(),
             field_visibility: Vec::new(),
             field_defaults: Vec::new(),
+            field_default_thunks: Vec::new(),
             attributes: attributes.clone(),
             type_parameters: type_param_names,
             type_param_bounds: type_param_bounds_list,
@@ -963,23 +964,6 @@ impl Generator {
             let mut resolved_fields = Vec::new();
             for (idx, f) in fields.iter().enumerate() {
                 let field_type = self.get_semantic_type(&f.field_type)?;
-                if let Some(default_expr) = &f.default_value {
-                    let field_name = f
-                        .name
-                        .as_ref()
-                        .map(|n| n.name.to_string())
-                        .unwrap_or_else(|| idx.to_string());
-                    let pos = f
-                        .name
-                        .as_ref()
-                        .and_then(|n| crate::errors::SourcePos::at(n.line, n.col));
-                    self.validate_default_expression(
-                        default_expr.clone(),
-                        &field_type,
-                        &format!("field '{}'", field_name),
-                        pos,
-                    )?;
-                }
                 if self.type_contains_ref(&field_type) {
                     let field_name = f
                         .name
@@ -1011,6 +995,7 @@ impl Generator {
             fields: fields_with_types,
             field_visibility,
             field_defaults,
+            field_default_thunks: Vec::new(),
             attributes: attributes.to_vec(),
             type_parameters: type_param_names,
             type_param_bounds: type_param_bounds_list,
@@ -1021,10 +1006,59 @@ impl Generator {
             methods: Vec::new(),
             source_module: None,
         };
+        let is_generic_struct = ty.generic_field_types.is_some();
         self.symbol_table
             .update_type(type_id, TypeDefinition::Struct(ty));
 
+        // Generic structs resolve their field types only at monomorphization,
+        // which reserves the thunks for the substituted shape instead.
+        if !is_generic_struct {
+            self.reserve_field_default_thunks(type_id, fields)?;
+        }
+
         self.symbol_table.pop_symbol();
+        Ok(())
+    }
+
+    /// Reserve a default-value thunk for every field that declares one.
+    /// The thunk bodies are compiled in pass 1c (see `defaults.rs`).
+    pub(super) fn reserve_field_default_thunks(
+        &mut self,
+        type_id: TypeId,
+        fields: &[StructField],
+    ) -> SaResult<()> {
+        let field_types: Vec<Type> = match self.symbol_table.get_type(type_id) {
+            TypeDefinition::Struct(s) => s.fields.iter().map(|(_, ty)| ty.clone()).collect(),
+            _ => return Ok(()),
+        };
+
+        for (idx, f) in fields.iter().enumerate() {
+            let Some(default_expr) = &f.default_value else {
+                continue;
+            };
+            let Some(expected_type) = field_types.get(idx).cloned() else {
+                continue;
+            };
+            let field_name = f
+                .name
+                .as_ref()
+                .map(|n| n.name.to_string())
+                .unwrap_or_else(|| idx.to_string());
+            let pos = f
+                .name
+                .as_ref()
+                .and_then(|n| crate::errors::SourcePos::at(n.line, n.col));
+
+            self.reserve_default_thunk(
+                super::defaults::DefaultOwner::StructField(type_id),
+                idx,
+                default_expr.clone(),
+                expected_type,
+                format!("field '{}'", field_name),
+                pos,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -1583,6 +1617,7 @@ impl Generator {
             fields: Vec::new(),
             field_visibility: Vec::new(),
             field_defaults: Vec::new(),
+            field_default_thunks: Vec::new(),
             attributes: Vec::new(),
             type_parameters: Vec::new(),
             type_param_bounds: Vec::new(),
@@ -2018,6 +2053,7 @@ impl Generator {
                 fields: Vec::new(),
                 field_visibility: s.field_visibility.clone(),
                 field_defaults: Vec::new(),
+                field_default_thunks: Vec::new(),
                 attributes: s.attributes.clone(),
                 type_parameters: s.type_parameters.clone(),
                 type_param_bounds: s.type_param_bounds.clone(),
@@ -2098,6 +2134,7 @@ impl Generator {
                     fields,
                     field_visibility: s.field_visibility.clone(),
                     field_defaults: s.field_defaults.clone(),
+                    field_default_thunks: s.field_default_thunks.clone(),
                     attributes: s.attributes.clone(),
                     type_parameters: s.type_parameters.clone(),
                     type_param_bounds: s.type_param_bounds.clone(),
@@ -2274,6 +2311,7 @@ impl Generator {
             fields: Vec::new(),
             field_visibility: Vec::new(),
             field_defaults: Vec::new(),
+            field_default_thunks: Vec::new(),
             attributes: Vec::new(),
             type_parameters: Vec::new(),
             type_param_bounds: Vec::new(),

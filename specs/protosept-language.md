@@ -2678,6 +2678,13 @@ struct Vec2(
 );
 ```
 
+A default expression is name-resolved and evaluated in the scope of the module
+that **declares** it, not the scope of the call site, so it may freely reference
+that module's constants, associated constants and constructors even when the
+type is constructed from another module. It may **not** reference other
+parameters or fields. The expression is re-evaluated on every call that omits
+the argument.
+
 Fields may be marked `pub` for public visibility (see §12.1.2).
 
 #### 12.1.1 Field-level visibility

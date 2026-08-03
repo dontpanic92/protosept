@@ -219,6 +219,14 @@ pub enum Expression {
         base: Identifier,
         type_args: Vec<Type>,
     },
+    // Generic instantiation reached through a qualified path
+    // (e.g., `lib.identity<int>`). Kept separate from `GenericInstantiation`
+    // so the module qualifier survives to codegen.
+    QualifiedGenericInstantiation {
+        object: Box<Expression>,
+        field: Identifier,
+        type_args: Vec<Type>,
+    },
 
     Ref(Box<Expression>),
     RefMut(Box<Expression>),
@@ -447,6 +455,18 @@ impl Expression {
                     .join(", ");
                 format!("{}<{}>", base.name, args)
             }
+            Expression::QualifiedGenericInstantiation {
+                object,
+                field,
+                type_args,
+            } => {
+                let args = type_args
+                    .iter()
+                    .map(|t| t.get_name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}.{}<{}>", object.get_name(), field.name, args)
+            }
             Expression::Cast {
                 expression,
                 target_type,
@@ -474,6 +494,7 @@ impl Expression {
             Expression::Ref(expr) => expr.get_pos(),
             Expression::RefMut(expr) => expr.get_pos(),
             Expression::GenericInstantiation { base, .. } => (base.line, base.col),
+            Expression::QualifiedGenericInstantiation { field, .. } => (field.line, field.col),
             Expression::Cast { expression, .. } => expression.get_pos(),
             Expression::Loop { pos, .. } => *pos,
             Expression::While { pos, .. } => *pos,

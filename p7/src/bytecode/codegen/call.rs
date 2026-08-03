@@ -194,6 +194,19 @@ impl Generator {
             );
         }
 
+        // Handle a turbofish through a qualified path: `lib.identity<int>(4)`
+        // or `holder.pick<int>(7)`.
+        if let Expression::QualifiedGenericInstantiation {
+            object,
+            field,
+            type_args,
+        } = &callee_expr
+        {
+            return self.generate_qualified_generic_call(
+                object, field, type_args, arguments, call_line, call_col,
+            );
+        }
+
         // Handle field-call (method or static method)
         if let Expression::FieldAccess { object, field } = &callee_expr {
             return self.generate_field_access_call(
@@ -208,6 +221,386 @@ impl Generator {
 
         // Non-field callee: top-level function, constructor, or intrinsic
         self.generate_simple_call(call_name, arguments, call_line, call_col)
+    }
+
+    /// Handles a turbofish reached through a qualified path:
+    /// `lib.identity<int>(4)` (cross-module generic function) or
+    /// `holder.pick<int>(7)` (generic method, local or imported).
+    ///
+    /// A cross-module generic cannot be monomorphized here: the body names
+    /// symbols from its defining module, so it is *requested* from that module
+    /// (see `xgeneric.rs`) and reached with `CallExternal`.
+    fn generate_qualified_generic_call(
+        &mut self,
+        object: &Expression,
+        field: &Identifier,
+        type_args: &[crate::ast::Type],
+        arguments: CallArgs,
+        call_line: usize,
+        call_col: usize,
+    ) -> SaResult<Type> {
+        if let Expression::Identifier(ident) = object
+            && let Some(module_path) = self.module_path_for_identifier(ident)
+        {
+            return self.generate_external_generic_function_call(
+                &module_path,
+                None,
+                field,
+                type_args,
+                arguments,
+                call_line,
+                call_col,
+            );
+        }
+
+        // Generic method: `receiver.method<T>(args)`. The receiver must be on
+        // the stack before the arguments.
+        let object_ty = self.generate_expression(object.clone())?;
+        let type_id = match &object_ty {
+            Type::Reference(inner) | Type::RefMut(inner) | Type::BoxType(inner) => {
+                match inner.as_ref() {
+                    Type::Struct(id) | Type::Enum(id) => Some(*id),
+                    _ => None,
+                }
+            }
+            Type::Struct(id) | Type::Enum(id) => Some(*id),
+            _ => None,
+        };
+
+        let type_id = type_id.ok_or_else(|| SemanticError::FunctionNotFound {
+            name: format!("{}<...>", field.name),
+            pos: field.pos(),
+        })?;
+
+        let (source_module, type_name) = match self.symbol_table.get_type(type_id) {
+            TypeDefinition::Struct(s) => (
+                s.source_module.clone(),
+                Self::last_path_segment(&s.qualified_name),
+            ),
+            TypeDefinition::Enum(e) => (
+                e.source_module.clone(),
+                Self::last_path_segment(&e.qualified_name),
+            ),
+            TypeDefinition::Proto(_) => {
+                return Err(SemanticError::FunctionNotFound {
+                    name: format!("{}<...>", field.name),
+                    pos: field.pos(),
+                });
+            }
+        };
+
+        if let Some(module_path) = source_module.filter(|p| *p != self._current_module_path) {
+            return self.generate_external_generic_function_call(
+                &module_path,
+                Some(type_name),
+                field,
+                type_args,
+                arguments,
+                call_line,
+                call_col,
+            );
+        }
+
+        // Same-module generic method: monomorphize locally.
+        let type_symbol_id = self
+            .symbol_table
+            .find_symbol_for_type(type_id)
+            .ok_or_else(|| SemanticError::FunctionNotFound {
+                name: field.name.to_string(),
+                pos: field.pos(),
+            })?;
+        let (method_symbol_id, _function_def) = self.resolve_method(type_symbol_id, field)?;
+        let func_id = self
+            .symbol_table
+            .get_symbol(method_symbol_id)
+            .and_then(|s| s.get_func_id())
+            .ok_or_else(|| SemanticError::FunctionNotFound {
+                name: field.name.to_string(),
+                pos: field.pos(),
+            })?;
+
+        let resolved_type_args = self.resolve_type_args(type_args)?;
+        let (_addr, mono_func_id, symbol_id) = self.monomorphize_function(
+            func_id,
+            resolved_type_args,
+            &field.name,
+            field.line,
+            field.col,
+        )?;
+        let mono = self.symbol_table.get_function(mono_func_id).clone();
+
+        let param_default_thunks = mono.default_thunks_skipping(1);
+        let ordered_exprs = self.process_arguments(
+            &format!("{}.{}", type_name, field.name),
+            call_line,
+            call_col,
+            arguments,
+            &mono.param_names[1..],
+            &param_default_thunks,
+            None,
+        )?;
+        self.push_typed_argument_list(ordered_exprs, &mono.params[1..], call_line, call_col)?;
+        self.builder.call(symbol_id);
+
+        Ok(mono.return_type.clone())
+    }
+
+    fn last_path_segment(qualified_name: &InternedString) -> InternedString {
+        match qualified_name.rsplit_once('.') {
+            Some((_, last)) => InternedString::from(last),
+            None => qualified_name.clone(),
+        }
+    }
+
+    /// The module path an identifier denotes, when it is an import binding.
+    fn module_path_for_identifier(&self, ident: &Identifier) -> Option<InternedString> {
+        let sym_id = self.symbol_table.find_symbol_in_scope(&ident.name)?;
+        let sym = self.symbol_table.get_symbol(sym_id)?;
+        let SymbolKind::Module(module_id) = sym.kind else {
+            return None;
+        };
+        Some(self.symbol_table.get_module(module_id)?.path.clone())
+    }
+
+    /// Request an instantiation from the defining module and emit the call.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_external_generic_function_call(
+        &mut self,
+        module_path: &InternedString,
+        owner_type: Option<InternedString>,
+        field: &Identifier,
+        type_args: &[crate::ast::Type],
+        arguments: CallArgs,
+        call_line: usize,
+        call_col: usize,
+    ) -> SaResult<Type> {
+        let resolved_type_args = self.resolve_type_args(type_args)?;
+        let symbol_name = self.request_external_instantiation(
+            module_path,
+            owner_type.clone(),
+            &field.name,
+            &resolved_type_args,
+            call_line,
+            call_col,
+        )?;
+
+        self.emit_external_instantiated_call(
+            module_path,
+            &symbol_name,
+            owner_type.is_some(),
+            &field.name,
+            arguments,
+            call_line,
+            call_col,
+        )
+    }
+
+    /// Emit arguments and the `CallExternal` for an already-materialized
+    /// cross-module instantiation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_external_instantiated_call(
+        &mut self,
+        module_path: &InternedString,
+        symbol_name: &InternedString,
+        has_self_receiver: bool,
+        call_name: &InternedString,
+        arguments: CallArgs,
+        call_line: usize,
+        call_col: usize,
+    ) -> SaResult<Type> {
+        let imported_module = self
+            .imported_modules
+            .get(module_path)
+            .ok_or_else(|| {
+                SemanticError::Other(format!(
+                    "Module '{}' not found in imported modules",
+                    module_path
+                ))
+            })?
+            .clone();
+
+        let func_id = super::xgeneric::module_member_func_id(&imported_module, symbol_name)
+            .ok_or_else(|| SemanticError::FunctionNotFound {
+                name: symbol_name.to_string(),
+                pos: SourcePos::at(call_line, call_col),
+            })?;
+        let function_def = imported_module.functions[func_id as usize].clone();
+
+        let mut type_map = std::collections::HashMap::new();
+        let mapped_params: Vec<Type> = function_def
+            .params
+            .iter()
+            .map(|p| self.map_type_from_module(&imported_module, p, &mut type_map))
+            .collect::<SaResult<Vec<_>>>()?;
+        let mapped_return =
+            self.map_type_from_module(&imported_module, &function_def.return_type, &mut type_map)?;
+
+        let skip = if has_self_receiver { 1 } else { 0 };
+        let param_default_thunks = function_def.default_thunks_skipping(skip);
+        let ordered_exprs = self.process_arguments(
+            call_name,
+            call_line,
+            call_col,
+            arguments,
+            &function_def.param_names[skip..],
+            &param_default_thunks,
+            Some(module_path),
+        )?;
+        self.push_typed_argument_list(ordered_exprs, &mapped_params[skip..], call_line, call_col)?;
+
+        let module_path_idx = self.add_string_constant(module_path);
+        let symbol_name_idx = self.add_string_constant(symbol_name);
+        self.builder.call_external(module_path_idx, symbol_name_idx);
+
+        Ok(mapped_return)
+    }
+
+    /// Cross-module generic call without a turbofish: infer the type arguments
+    /// from the argument expressions, then request the instantiation from the
+    /// defining module. Mirrors `generate_inferred_generic_call`, including its
+    /// deliberately narrow rule that every parameter must name a type parameter
+    /// directly.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_inferred_external_generic_call(
+        &mut self,
+        module_path: &InternedString,
+        owner_type: Option<InternedString>,
+        field: &Identifier,
+        function_def: &crate::semantic::Function,
+        arguments: CallArgs,
+        call_line: usize,
+        call_col: usize,
+    ) -> SaResult<Type> {
+        let call_name = format!("{}.{}", module_path, field.name);
+
+        let Some(generic_param_types) = function_def.generic_param_types.as_ref() else {
+            return Err(Self::explicit_type_args_required(
+                &call_name, call_line, call_col,
+            ));
+        };
+
+        let skip = if owner_type.is_some() { 1 } else { 0 };
+        let mut param_slots: Vec<InternedString> = Vec::with_capacity(generic_param_types.len());
+        for parsed in generic_param_types.iter().skip(skip) {
+            let crate::ast::Type::Identifier(ident) = parsed else {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            };
+            if !function_def.type_parameters.contains(&ident.name) {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            }
+            param_slots.push(ident.name.clone());
+        }
+
+        let ordered_exprs = self.process_arguments(
+            &call_name,
+            call_line,
+            call_col,
+            arguments,
+            &function_def.param_names[skip..],
+            &vec![None; function_def.param_names.len().saturating_sub(skip)],
+            None,
+        )?;
+
+        if ordered_exprs.len() != param_slots.len() {
+            return Err(SemanticError::TypeMismatch {
+                lhs: format!("{} args expected", param_slots.len()),
+                rhs: format!("{} provided", ordered_exprs.len()),
+                pos: SourcePos::at(call_line, call_col),
+            });
+        }
+
+        // Emit the arguments first (they must sit on the stack below the call)
+        // and pin each type parameter as we go.
+        let mut bindings: std::collections::HashMap<InternedString, Type> =
+            std::collections::HashMap::new();
+        for (arg_slot, slot) in ordered_exprs.into_iter().zip(param_slots.iter()) {
+            let super::args::ArgSlot::Provided(expr) = arg_slot else {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            };
+            let move_info = self.compute_move_info(&expr);
+            let arg_ty = self.generate_expression_with_expected_type(expr, None)?;
+            if let Some((id, is_param)) = move_info {
+                if is_param {
+                    self.mark_param_moved(id);
+                } else {
+                    self.mark_variable_moved(id);
+                }
+            }
+
+            match bindings.get(slot) {
+                None => {
+                    bindings.insert(slot.clone(), arg_ty);
+                }
+                Some(bound) if *bound == arg_ty => {}
+                Some(bound) => {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: format!(
+                            "type parameter '{}' of '{}' already inferred as {}",
+                            slot,
+                            call_name,
+                            self.type_to_string(bound)
+                        ),
+                        rhs: format!("argument of type {}", self.type_to_string(&arg_ty)),
+                        pos: SourcePos::at(call_line, call_col),
+                    });
+                }
+            }
+        }
+
+        let mut type_args = Vec::with_capacity(function_def.type_parameters.len());
+        for name in function_def.type_parameters.iter() {
+            let Some(ty) = bindings.get(name) else {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            };
+            type_args.push(ty.clone());
+        }
+
+        let symbol_name = self.request_external_instantiation(
+            module_path,
+            owner_type,
+            &field.name,
+            &type_args,
+            call_line,
+            call_col,
+        )?;
+
+        let imported_module = self
+            .imported_modules
+            .get(module_path)
+            .ok_or_else(|| {
+                SemanticError::Other(format!(
+                    "Module '{}' not found in imported modules",
+                    module_path
+                ))
+            })?
+            .clone();
+        let mono_func_id = super::xgeneric::module_member_func_id(&imported_module, &symbol_name)
+            .ok_or_else(|| SemanticError::FunctionNotFound {
+            name: symbol_name.to_string(),
+            pos: SourcePos::at(call_line, call_col),
+        })?;
+        let mut type_map = std::collections::HashMap::new();
+        let mapped_return = self.map_type_from_module(
+            &imported_module,
+            &imported_module.functions[mono_func_id as usize]
+                .return_type
+                .clone(),
+            &mut type_map,
+        )?;
+
+        let module_path_idx = self.add_string_constant(module_path);
+        let symbol_name_idx = self.add_string_constant(&symbol_name);
+        self.builder.call_external(module_path_idx, symbol_name_idx);
+
+        Ok(mapped_return)
     }
 
     /// Handles generic instantiation calls like `identity<int>(42)` or `Container<int>(value)`
@@ -291,7 +684,8 @@ impl Generator {
             base.col,
             arguments,
             &function_def.param_names,
-            &function_def.param_defaults,
+            &function_def.param_default_thunks,
+            None,
         )?;
 
         self.push_typed_argument_list(ordered_exprs, &function_def.params, base.line, base.col)?;
@@ -612,6 +1006,24 @@ impl Generator {
             })?
             .clone();
 
+        // A generic reached through a module path is instantiated in its
+        // defining module. Without an explicit turbofish the type arguments are
+        // inferred from the argument types, using the same narrow rule as the
+        // same-module path (every parameter must name a type parameter).
+        if !function_def.type_parameters.is_empty() {
+            return self
+                .generate_inferred_external_generic_call(
+                    &module_path,
+                    None,
+                    field,
+                    &function_def,
+                    arguments,
+                    call_line,
+                    call_col,
+                )
+                .map(Some);
+        }
+
         // Map the return type from the imported module's type table to the current
         // module's type table.  Without this, TypeIds in the return type (e.g. a
         // struct defined in the imported module) would refer to the wrong entries.
@@ -627,7 +1039,8 @@ impl Generator {
             call_col,
             arguments,
             &function_def.param_names,
-            &function_def.param_defaults,
+            &function_def.param_default_thunks,
+            Some(&module_path),
         )?;
 
         let mut type_map = std::collections::HashMap::new();
@@ -752,7 +1165,8 @@ impl Generator {
             field.col,
             arguments,
             &function_def.param_names,
-            &function_def.param_defaults,
+            &function_def.param_default_thunks,
+            None,
         )?;
 
         self.push_typed_argument_list(ordered_exprs, &function_def.params, field.line, field.col)?;
@@ -1293,7 +1707,7 @@ impl Generator {
                 )));
             }
             let param_names_full = &function_def.param_names;
-            let param_defaults_full = &function_def.param_defaults;
+            let param_default_thunks = function_def.default_thunks_skipping(1);
 
             let type_symbol = self
                 .symbol_table
@@ -1306,7 +1720,8 @@ impl Generator {
                 field.col,
                 arguments,
                 &param_names_full[1..],
-                &param_defaults_full[1..],
+                &param_default_thunks,
+                None,
             )?;
 
             self.push_typed_argument_list(
@@ -1344,7 +1759,7 @@ impl Generator {
 
         // Process arguments using the imported function definition
         let param_names_full = &function_def.param_names;
-        let param_defaults_full = &function_def.param_defaults;
+        let param_default_thunks = function_def.default_thunks_skipping(1);
 
         if !Self::method_has_self_receiver(&function_def) {
             return Err(SemanticError::Other(format!(
@@ -1383,7 +1798,8 @@ impl Generator {
             field.col,
             arguments,
             &param_names_full[1..],
-            &param_defaults_full[1..],
+            &param_default_thunks,
+            Some(&source_module_path),
         )?;
 
         self.push_typed_argument_list(
@@ -1880,7 +2296,8 @@ impl Generator {
             call_col,
             arguments,
             &function_def.param_names,
-            &function_def.param_defaults,
+            &function_def.param_default_thunks,
+            None,
         )?;
 
         self.push_typed_argument_list(ordered_exprs, &function_def.params, call_line, call_col)?;
@@ -1948,13 +2365,18 @@ impl Generator {
             param_slots.push(ident.name.clone());
         }
 
+        // A generic function's parameter types are placeholders until
+        // monomorphization, so no default thunk exists yet: an omitted
+        // defaulted argument here cannot be typed, and the call needs an
+        // explicit turbofish instead.
         let ordered_exprs = self.process_arguments(
             &call_name,
             call_line,
             call_col,
             arguments,
             &function_def.param_names,
-            &function_def.param_defaults,
+            &vec![None; function_def.param_names.len()],
+            None,
         )?;
 
         if ordered_exprs.len() != param_slots.len() {
@@ -1969,7 +2391,12 @@ impl Generator {
         // the call) and record each one's natural type as we go.
         let mut bindings: std::collections::HashMap<InternedString, Type> =
             std::collections::HashMap::new();
-        for (expr, slot) in ordered_exprs.into_iter().zip(param_slots.iter()) {
+        for (arg_slot, slot) in ordered_exprs.into_iter().zip(param_slots.iter()) {
+            let super::args::ArgSlot::Provided(expr) = arg_slot else {
+                return Err(Self::explicit_type_args_required(
+                    &call_name, call_line, call_col,
+                ));
+            };
             let move_info = self.compute_move_info(&expr);
             let arg_ty = self.generate_expression_with_expected_type(expr, None)?;
             if let Some((id, is_param)) = move_info {
@@ -2122,7 +2549,8 @@ impl Generator {
             field.col,
             arguments,
             &function_def.param_names,
-            &function_def.param_defaults,
+            &function_def.param_default_thunks,
+            Some(&source_module_path),
         )?;
 
         // Map parameter types from source module

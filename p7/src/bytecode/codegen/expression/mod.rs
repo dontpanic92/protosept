@@ -161,6 +161,13 @@ impl Generator {
                 rhs: format!("generic type instantiation '{}'", base.name),
                 pos: self.make_pos(base.line, base.col),
             }),
+            Expression::QualifiedGenericInstantiation { field, .. } => {
+                Err(SemanticError::TypeMismatch {
+                    lhs: "expression value".to_string(),
+                    rhs: format!("generic instantiation '{}' must be called", field.name),
+                    pos: self.make_pos(field.line, field.col),
+                })
+            }
             Expression::Loop { body, .. } => self.generate_loop(*body),
             Expression::While {
                 condition,

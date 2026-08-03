@@ -9,6 +9,94 @@ Last updated: 2026-07-31
 
 ## Resolved
 
+### 25. Default-value expressions didn't survive a module import — RESOLVED
+**Status: shipped.** A field/parameter default used to be stored as an **AST
+expression** in the defining module and spliced verbatim into the *call site* by
+`process_arguments` (`p7/src/bytecode/codegen/args.rs`), where it was then
+generated in the **caller's** scope. Only literals resolved there; anything
+naming a symbol failed:
+
+```p7
+// in module `lib`
+pub struct[Copy] Color(pub r: float, pub g: float, pub b: float, pub a: float = 1.0) {
+    pub WHITE = Self(1.0, 1.0, 1.0, 1.0);
+}
+pub struct Text(content: string, color: Color = Color.WHITE);
+
+// in any consuming module
+lib.Text("hi")     // FunctionNotFound / VariableNotFound before the fix
+```
+
+Each default is now compiled **once, in its defining module**, into a synthetic
+zero-argument *thunk* registered at that module's root scope
+(`p7/src/bytecode/codegen/defaults.rs`). `process_arguments` returns
+`ArgSlot::Provided | ArgSlot::Default(thunk)` instead of splicing AST, and an
+omitted argument lowers to a `Call` (same module) or `CallExternal` (cross
+module). Because thunks are ordinary functions, defaults now also survive module
+serialization — the `#[serde(skip)]` AST never did.
+
+Two related bugs were fixed by the same change, both of which reproduced in a
+**single-module** compile (contradicting this entry's earlier claim that all
+three forms worked there):
+
+* A `fn` **parameter** default naming a module-level `let` failed
+  (`Variable not found`), because `register_function_signature` validated
+  defaults *before* module-level bindings were registered.
+* A field or parameter default naming an **associated constant**
+  (`= Color.WHITE`) failed (`Function not found`), because defaults were
+  validated before struct/enum method signatures were registered.
+
+Default expressions are now checked and compiled in a new **pass 1c**, after
+module bindings (pass 1a-bis) and method signatures (pass 1b-method-sigs), so a
+default may name either regardless of declaration order.
+
+`radiance_scripting`'s `ui.p7` `Text` / `TextButton` carry
+`color: Color = Color.WHITE` again. Regression coverage:
+`p7/tests/xmodule_defaults.rs`, `p7/tests/default_values.rs`,
+`yaobow/yaobow/tests/pal3_start_menu_ui_compile.rs`.
+
+### 28. Generics were unusable across a module boundary — RESOLVED
+**Status: shipped.** Two independent breakages, both found while fixing #25:
+
+1. **Parser.** `lib.identity<int>(4)` did not parse as a call.
+   `parse_expression_suffix` only attempted turbofish type arguments when the
+   accumulated expression was a bare `Expression::Identifier`, so once
+   `lib.identity` had become a `FieldAccess` the `<` / `>` were parsed as
+   comparison operators (`Variable not found: lib`).
+2. **Codegen.** `lib.identity(4)` mis-typed with
+   `argument type int != parameter type unit`: none of the three cross-module
+   call paths (`try_generate_module_call`,
+   `generate_external_static_method_call`, and the external fallback in
+   `generate_struct_instance_method_call`) looked at `type_parameters` or called
+   `monomorphize_function`, so an unbound `T` was treated as a concrete
+   unresolved type.
+
+A turbofish is now accepted after a qualified path
+(`Expression::QualifiedGenericInstantiation`), committed only when the closing
+`>` is immediately followed by `(` so `h.n < n` stays a comparison.
+
+Monomorphizing an imported generic in the *caller's* module would regenerate the
+body against the caller's scope — the same bug class as #25. Instead the
+importer **requests** an instantiation from the defining module
+(`p7/src/bytecode/codegen/xgeneric.rs`): the request is recorded in a registry
+shared by every generator in the compilation, the defining module is recompiled
+with the accumulated request set, and the monomorphized function is exported
+under a root-scope `$generic$…` alias that the call site reaches with
+`CallExternal`. Recompilation only appends symbols/functions/types, so ids
+already mapped into an importer stay valid, and `generate` rebuilds
+`Module::imported_modules` from the shared compiled-module cache so every
+embedded copy is the final one.
+
+Type arguments may be inferred (`lib.identity(5)`) under the same narrow rule as
+the same-module path — every parameter must name a type parameter directly —
+otherwise an explicit turbofish is required. Generic *methods* on imported types
+(`h.pick<int>(7)`) are monomorphized inside their type's scope so `Self`
+resolves. Regression coverage: `p7/tests/xmodule_generics.rs`.
+
+**Known limitation:** a type argument naming a type from a *third* module is
+rendered by qualified name into the defining module's namespace, so it only
+resolves if that module also imports it.
+
 ### Mutability model: `ref<T>` / `refmut<T>` + value-type interior mutation
 **Status: shipped.** Borrows are now two-strength: `ref<T>` is a **read-only** view and
 `refmut<T>` is a **mutable** view (receivers `ref self` / `refmut self`). Writing through
@@ -64,47 +152,6 @@ reason; the `Int` arm (and the nullable `?int` arm) now do the same.
 
 Affects any IDL method returning a negative `int`. Regression coverage:
 `radiance/radiance_scripting/tests/ui_latch_smoke.rs::negative_ints_round_trip_from_the_host`.
-
-### 25. Default-value expressions don't survive a module import
-**Impact: HIGH** — A field/parameter default is stored as an **AST expression**
-in the defining module and spliced verbatim into the *call site* by
-`process_arguments` (`p7/src/bytecode/codegen/args.rs`), where it is then
-generated in the **caller's** scope. Only literals resolve there. Anything
-naming a symbol fails:
-
-```p7
-// in module `lib`
-pub struct[Copy] Color(pub r: float, pub g: float, pub b: float, pub a: float = 1.0) {
-    pub WHITE = Self(1.0, 1.0, 1.0, 1.0);
-}
-pub struct Text(content: string, color: Color = Color.WHITE);   // or `Color(...)`,
-                                                                // or a module-level `let`
-
-// in any consuming module
-lib.Text("hi")
-//  -> FunctionNotFound { name: "Color" }      (constructor form)
-//  -> FunctionNotFound { name: "WHITE" }      (associated constant form)
-//  -> VariableNotFound { name: "WHITE" }      (module-level `let` form)
-```
-
-All three forms work in a single-module compile, which is why
-`p7/tests/default_values.rs` passes and the gap went unnoticed: every default
-in the shipped scripts is a literal (`0.0`, `true`, `null`, `-1`).
-
-This blocks the ergonomic payoff of aggregate value types in a library module.
-`radiance_scripting.ui`'s `Text` / `TextButton` currently require an explicit
-`color: Color` argument for exactly this reason, where `= Color.WHITE` was
-intended.
-
-**Fix sketch:** resolve default expressions in the *defining* module's scope
-rather than the caller's — either by generating them in that scope, or by
-qualifying their free identifiers at registration time using the type's
-already-recorded `source_module`. Care needed for shadowing, parameter
-references, and per-call-site module aliases (`import lib as x`).
-
-**Workaround:** pass the value explicitly at the call site; associated
-constants (`Color.WHITE`) work fine in ordinary expression positions,
-including across modules.
 
 ### 24. `Copy` proto was documented but not declarable — RESOLVED
 **Status: shipped.** `Type::is_copy_treated` had always looked for a `Copy`

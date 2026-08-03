@@ -31,16 +31,20 @@ impl Generator {
             .iter()
             .map(|(name, _)| name.clone())
             .collect();
-        let field_defaults: Vec<Option<Expression>> = struct_def.field_defaults.clone();
+        let field_default_thunks: Vec<Option<InternedString>> = (0..struct_def.fields.len())
+            .map(|i| struct_def.field_default_thunks.get(i).cloned().flatten())
+            .collect();
 
-        // Process arguments using shared logic
+        // Process arguments using shared logic. The defaults belong to the
+        // module that declares the struct, so their thunks are called there.
         let ordered_exprs = self.process_arguments(
             &call_name,
             call_line,
             call_col,
             call.arguments,
             &field_names,
-            &field_defaults,
+            &field_default_thunks,
+            struct_def.source_module.as_ref(),
         )?;
 
         let field_types: Vec<Type> = struct_def

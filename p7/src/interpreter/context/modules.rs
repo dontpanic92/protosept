@@ -373,6 +373,12 @@ impl Context {
             RuntimeError::Other(format!("Module '{}' has no root symbol", module_path))
         })?;
 
+        if let Some(direct) = root_symbol.children.get(symbol_name) {
+            // A top-level symbol wins over the `Type.method` interpretation
+            // below, which matters for compiler-synthesized names.
+            return Ok(*direct);
+        }
+
         if let Some((type_name, method_name)) = symbol_name.split_once('.') {
             let type_sym_id = root_symbol.children.get(type_name).ok_or_else(|| {
                 RuntimeError::Other(format!(

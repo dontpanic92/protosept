@@ -167,6 +167,14 @@ pub struct Function {
     pub param_names: Vec<InternedString>,
     #[serde(skip)]
     pub param_defaults: Vec<Option<crate::ast::Expression>>,
+    /// Root-scope name of the synthetic zero-argument thunk that evaluates each
+    /// parameter's default, parallel to `params`. The thunk is compiled in the
+    /// module that *declares* the default, so a call site in another module can
+    /// reach it with `CallExternal` instead of re-generating the defining
+    /// module's AST in its own scope (see `specs/language-gaps.md` #25).
+    /// Unlike `param_defaults`, this survives serialization.
+    #[serde(default)]
+    pub param_default_thunks: Vec<Option<InternedString>>,
     pub return_type: Type,
     #[serde(skip)]
     pub attributes: Vec<crate::ast::Attribute>,
@@ -188,6 +196,18 @@ pub struct Function {
     pub generic_body: Option<Vec<crate::ast::Statement>>,
     // For monomorphized functions: stores the base generic function's FunctionId and concrete type arguments
     pub monomorphization: Option<(FunctionId, Vec<Type>)>,
+}
+
+impl Function {
+    /// `param_default_thunks` re-aligned to `params` and with the first `skip`
+    /// entries dropped (used to strip a `self` receiver). The stored vector is
+    /// only grown up to the last defaulted parameter, so it may be shorter than
+    /// `params` — or empty — and must not be sliced directly.
+    pub fn default_thunks_skipping(&self, skip: usize) -> Vec<Option<InternedString>> {
+        (skip..self.params.len())
+            .map(|i| self.param_default_thunks.get(i).cloned().flatten())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -229,6 +249,10 @@ pub struct Struct {
     pub field_visibility: Vec<bool>,
     #[serde(skip)]
     pub field_defaults: Vec<Option<crate::ast::Expression>>,
+    /// Root-scope name of the synthetic zero-argument thunk that evaluates each
+    /// field's default, parallel to `fields`. See `Function::param_default_thunks`.
+    #[serde(default)]
+    pub field_default_thunks: Vec<Option<InternedString>>,
     #[serde(skip)]
     pub attributes: Vec<crate::ast::Attribute>,
     // For generic structs: stores the original type parameter names
@@ -759,6 +783,18 @@ impl SymbolTable {
         self.symbols[current_id as usize]
             .children
             .insert(symbol_name, symbol_id);
+        symbol_id
+    }
+
+    /// Insert a symbol into the module's **root** scope regardless of the
+    /// current symbol chain. Used for compiler-synthesized top-level functions
+    /// (e.g. default-value thunks) that must be resolvable by name from another
+    /// module via `CallExternal`.
+    pub fn insert_symbol_at_root(&mut self, symbol: Symbol) -> SymbolId {
+        let symbol_id = self.symbols.len() as SymbolId;
+        let symbol_name = symbol.name.clone();
+        self.symbols.push(symbol);
+        self.symbols[0].children.insert(symbol_name, symbol_id);
         symbol_id
     }
 

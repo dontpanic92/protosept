@@ -195,7 +195,7 @@ impl Generator {
                     Self::extract_intrinsic_name(&function_def.attributes).unwrap();
 
                 let param_names = function_def.param_names.clone();
-                let param_defaults: Vec<Option<Expression>> = function_def.param_defaults.clone();
+                let param_default_thunks = function_def.default_thunks_skipping(1);
 
                 // Use shared argument processing logic
                 let ordered_exprs = self.process_arguments(
@@ -204,7 +204,8 @@ impl Generator {
                     call_col,
                     arguments.clone(),
                     &param_names[1..],
-                    &param_defaults[1..],
+                    &param_default_thunks,
+                    Some(&InternedString::from("builtin")),
                 )?;
 
                 // receivers already on stack
@@ -298,7 +299,7 @@ impl Generator {
         let (
             intrinsic_name,
             param_names,
-            param_defaults,
+            param_default_thunks,
             generic_param_types,
             generic_return_type,
             return_type,
@@ -337,7 +338,7 @@ impl Generator {
             (
                 intrinsic_name,
                 function_def.param_names.clone(),
-                function_def.param_defaults.clone(),
+                function_def.default_thunks_skipping(1),
                 function_def.generic_param_types.clone(),
                 function_def.generic_return_type.clone(),
                 function_def.return_type.clone(),
@@ -403,7 +404,8 @@ impl Generator {
             call_col,
             arguments.clone(),
             &param_names[1..], // Skip self parameter
-            &param_defaults[1..],
+            &param_default_thunks,
+            Some(&InternedString::from("builtin")),
         )?;
 
         // Receiver already on stack from generate_expression

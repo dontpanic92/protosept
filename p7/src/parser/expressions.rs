@@ -34,6 +34,16 @@ impl Parser {
         })
     }
 
+    /// True when `expr` is a chain of plain identifiers (`a`, `a.b`, `a.b.c`) —
+    /// the only shapes that can name a module or a type for a turbofish.
+    fn is_qualified_path(expr: &Expression) -> bool {
+        match expr {
+            Expression::Identifier(_) => true,
+            Expression::FieldAccess { object, .. } => Self::is_qualified_path(object),
+            _ => false,
+        }
+    }
+
     fn parse_expression_suffix(&mut self, mut expression: Expression) -> ParseResult<Expression> {
         loop {
             // Check for generic type arguments after an identifier: Container<int>
@@ -49,6 +59,29 @@ impl Parser {
                     continue;
                 }
                 // If failed, it's a comparison operator, break out
+                break;
+            }
+
+            // Turbofish after a qualified path: `lib.identity<int>(4)`.
+            // Only committed when the type arguments are immediately followed
+            // by `(`, so an ordinary comparison such as `h.n < n` is still
+            // parsed as a comparison.
+            if let Expression::FieldAccess { object, field } = &expression
+                && self.peek_match(TokenType::LessThan)
+                && Self::is_qualified_path(object)
+            {
+                let saved_pos = self.position;
+                if let Ok(type_args) = self.try_parse_type_arguments() {
+                    if self.peek_match(TokenType::OpenParen) {
+                        expression = Expression::QualifiedGenericInstantiation {
+                            object: object.clone(),
+                            field: field.clone(),
+                            type_args,
+                        };
+                        continue;
+                    }
+                    self.position = saved_pos;
+                }
                 break;
             }
 
