@@ -108,6 +108,7 @@ impl Generator {
             .join(", ");
         let monomorphized_name =
             InternedString::from(format!("{}<{}>", base_struct.qualified_name, type_args_str));
+        let monomorphized_name_for_symbol = monomorphized_name.clone();
 
         // Create the monomorphized struct
         let monomorphized_struct = Struct {
@@ -132,11 +133,14 @@ impl Generator {
         let new_type_id = self
             .symbol_table
             .add_type(TypeDefinition::Struct(monomorphized_struct));
+        self.register_monomorphized_type_symbol(&monomorphized_name_for_symbol, new_type_id);
 
         // Cache it
         self.symbol_table
             .monomorphization_cache
             .insert(cache_key, new_type_id);
+
+        self.materialize_conformance(new_type_id, base_type_id, &type_args, line, col)?;
 
         // Reserve a default thunk per defaulted field, now that the field
         // types are concrete.
@@ -264,6 +268,7 @@ impl Generator {
             .join(", ");
         let monomorphized_name =
             InternedString::from(format!("{}<{}>", base_enum.qualified_name, type_args_str));
+        let monomorphized_name_for_symbol = monomorphized_name.clone();
 
         // Create the monomorphized enum
         let monomorphized_enum = Enum {
@@ -285,13 +290,152 @@ impl Generator {
         let new_type_id = self
             .symbol_table
             .add_type(TypeDefinition::Enum(monomorphized_enum));
+        self.register_monomorphized_type_symbol(&monomorphized_name_for_symbol, new_type_id);
 
         // Cache it
         self.symbol_table
             .monomorphization_cache
             .insert(cache_key, new_type_id);
 
+        self.materialize_conformance(new_type_id, base_type_id, &type_args, line, col)?;
+
         Ok(Type::Enum(new_type_id))
+    }
+
+    /// Give a monomorphized type a root-scope symbol under its mangled
+    /// qualified name (`$root.Wrapper<int>`).
+    ///
+    /// Round-tripping a monomorphized type through `type_to_parsed_type` (which
+    /// every `Self` substitution does) renders it by qualified name, and
+    /// `resolve_qualified_type_name` resolves such synthetic names by looking
+    /// the symbol up. The name is mangled, so it cannot collide with anything
+    /// the user can spell.
+    fn register_monomorphized_type_symbol(&mut self, name: &InternedString, type_id: TypeId) {
+        if self
+            .symbol_table
+            .find_symbol_by_qualified_name(name)
+            .is_some()
+        {
+            return;
+        }
+        self.symbol_table.insert_symbol_at_root(Symbol::new(
+            name.clone(),
+            name.clone(),
+            SymbolKind::Type(type_id),
+        ));
+    }
+
+    /// Monomorphize every method a monomorphized type needs in order to satisfy
+    /// the protos it declares conformance to, hang them off the type's symbol
+    /// (the runtime vtable is built from those children), and only then check
+    /// conformance.
+    ///
+    /// A generic type's method signatures are placeholders (`unit`) until it is
+    /// instantiated, so conformance cannot be checked at the declaration —
+    /// `check_struct_conformance` is skipped there and run here instead, where
+    /// the signatures are concrete and the diagnostic can name the offending
+    /// instantiation.
+    fn materialize_conformance(
+        &mut self,
+        mono_type_id: TypeId,
+        base_type_id: TypeId,
+        type_args: &[Type],
+        line: usize,
+        col: usize,
+    ) -> SaResult<()> {
+        let (conforming_to, conforming_to_args, mono_qualified_name, is_enum) =
+            match self.symbol_table.get_type(mono_type_id) {
+                TypeDefinition::Struct(s) => (
+                    s.conforming_to.clone(),
+                    s.conforming_to_args.clone(),
+                    s.qualified_name.clone(),
+                    false,
+                ),
+                TypeDefinition::Enum(e) => (
+                    e.conforming_to.clone(),
+                    e.conforming_to_args.clone(),
+                    e.qualified_name.clone(),
+                    true,
+                ),
+                TypeDefinition::Proto(_) => return Ok(()),
+            };
+        if conforming_to.is_empty() {
+            return Ok(());
+        }
+
+        let mut method_names: Vec<InternedString> = Vec::new();
+        for &proto_id in &conforming_to {
+            let TypeDefinition::Proto(proto) = self.symbol_table.get_type(proto_id) else {
+                continue;
+            };
+            let names: Vec<InternedString> = if !proto.methods.is_empty() {
+                proto.methods.iter().map(|(n, _, _)| n.clone()).collect()
+            } else {
+                proto
+                    .method_templates
+                    .iter()
+                    .map(|(n, _, _)| n.clone())
+                    .collect()
+            };
+            for name in names {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
+                }
+            }
+        }
+
+        let (Some(base_symbol_id), Some(mono_symbol_id)) = (
+            self.symbol_table.find_symbol_for_type(base_type_id),
+            self.symbol_table.find_symbol_for_type(mono_type_id),
+        ) else {
+            return Ok(());
+        };
+        let self_type = if is_enum {
+            Type::Enum(mono_type_id)
+        } else {
+            Type::Struct(mono_type_id)
+        };
+
+        for method_name in method_names {
+            let Some(base_func_id) = self
+                .symbol_table
+                .get_symbol(base_symbol_id)
+                .and_then(|s| s.children.get(&method_name).copied())
+                .and_then(|id| self.symbol_table.get_symbol(id))
+                .and_then(|s| s.get_func_id())
+            else {
+                // Missing entirely — `check_struct_conformance` reports it.
+                continue;
+            };
+
+            let (_addr, mono_func_id, origin_symbol_id) = self.monomorphize_function_with_self(
+                base_func_id,
+                type_args.to_vec(),
+                Some(self_type.clone()),
+                &method_name,
+                line,
+                col,
+            )?;
+
+            // The vtable maps (type symbol, method name) → symbol, and
+            // `find_type_method` looks the method up by
+            // `<type qualified name>.<method>`, so the monomorphized body needs
+            // an alias under the instantiated type's name. Its address is
+            // patched from the origin symbol once the body is generated.
+            let alias = Symbol::new(
+                method_name.clone(),
+                InternedString::from(format!("{}.{}", mono_qualified_name, method_name)),
+                SymbolKind::Function {
+                    func_id: mono_func_id,
+                    address: 0xFFFFFFFF,
+                },
+            );
+            let alias_id = self.symbol_table.insert_symbol_under(mono_symbol_id, alias);
+            self.generic_alias_symbols
+                .push((origin_symbol_id, alias_id));
+        }
+
+        self.check_struct_conformance(mono_type_id, &conforming_to, &conforming_to_args, line, col)
     }
 
     /// Monomorphize a generic function with concrete type arguments
@@ -299,6 +443,26 @@ impl Generator {
         &mut self,
         base_func_id: FunctionId,
         type_args: Vec<Type>,
+        base_name: &str,
+        line: usize,
+        col: usize,
+    ) -> SaResult<(u32, FunctionId, u32)> {
+        self.monomorphize_function_with_self(base_func_id, type_args, None, base_name, line, col)
+    }
+
+    /// As `monomorphize_function`, but binding `Self` to `self_type` while the
+    /// signature is substituted and while the body is generated.
+    ///
+    /// A method declared inside a generic type is generic in the *type's*
+    /// parameters (`type_parameters` is stored as `enclosing ++ own`), and its
+    /// receiver is spelled `Self` — `ref self` parses as `ref<Self>`. Resolving
+    /// `Self` from the symbol chain would find the *base* generic declaration,
+    /// so the concrete instantiation has to be passed in explicitly.
+    pub(super) fn monomorphize_function_with_self(
+        &mut self,
+        base_func_id: FunctionId,
+        type_args: Vec<Type>,
+        self_type: Option<Type>,
         _base_name: &str,
         line: usize,
         col: usize,
@@ -409,6 +573,10 @@ impl Generator {
             // Convert the semantic Type back to ParsedType for substitution
             let parsed_type = self.type_to_parsed_type(concrete_type);
             parsed_type_substitution.insert(param_name.clone(), parsed_type);
+        }
+        if let Some(self_ty) = &self_type {
+            let parsed_self = self.type_to_parsed_type(self_ty);
+            parsed_type_substitution.insert(InternedString::from("Self"), parsed_self);
         }
 
         // Substitute and resolve parameter types
@@ -521,12 +689,20 @@ impl Generator {
         // generics have no body to generate — the call site emits `InvokeHost`
         // straight from `intrinsic_name`, so there is nothing to queue.
         if let Some(body) = body {
+            let type_bindings: std::collections::HashMap<InternedString, Type> = base_func
+                .type_parameters
+                .iter()
+                .cloned()
+                .zip(type_args.iter().cloned())
+                .collect();
             self.pending_monomorphizations.push((
                 symbol_id,
                 new_func_id,
                 body.clone(),
                 monomorphized_func.param_names.clone(),
                 monomorphized_params.clone(),
+                self_type.clone(),
+                type_bindings,
             ));
         }
 

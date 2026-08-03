@@ -112,6 +112,8 @@ pub struct Generator {
         Vec<Statement>,
         Vec<InternedString>,
         Vec<Type>,
+        Option<Type>,
+        std::collections::HashMap<InternedString, Type>,
     )>,
     pub(super) module_provider: Box<dyn crate::ModuleProvider>,
     pub(super) imported_modules: std::collections::HashMap<InternedString, Module>,
@@ -129,6 +131,12 @@ pub struct Generator {
     pub(super) string_constant_ids: std::collections::HashMap<String, u32>,
     // Track the containing type when generating methods (for Self resolution)
     pub(super) current_self_type: Option<Type>,
+    /// Type parameters bound to concrete types while a monomorphized body is
+    /// generated, so a body may name them in *type* position (`let x: T = ..`,
+    /// `Wrapper<T>(x)`). Consulted by `get_semantic_type` ahead of scope
+    /// lookup — a type parameter shadows any same-named type in scope, exactly
+    /// as it does in the signature.
+    pub(super) active_type_bindings: std::collections::HashMap<InternedString, Type>,
     pub(super) is_compiling_builtin: bool,
     // Track type parameters of the enclosing generic type (struct/enum) when processing methods
     pub(super) enclosing_type_params: Vec<InternedString>,
@@ -244,6 +252,7 @@ impl Generator {
             string_constants: Vec::new(),
             string_constant_ids: std::collections::HashMap::new(),
             current_self_type: None,
+            active_type_bindings: std::collections::HashMap::new(),
             is_compiling_builtin: false,
             enclosing_type_params: Vec::new(),
             enclosing_type_param_bounds: Vec::new(),
@@ -627,7 +636,8 @@ impl Generator {
             // Take all pending monomorphizations
             let pending = std::mem::take(&mut self.pending_monomorphizations);
 
-            for (symbol_id, func_id, body, param_names, params) in pending {
+            for (symbol_id, func_id, body, param_names, params, self_type, type_bindings) in pending
+            {
                 let monomorph_return_type =
                     self.symbol_table.get_function(func_id).return_type.clone();
                 let diverges = block_diverges(&body);
@@ -657,6 +667,14 @@ impl Generator {
                     .collect();
 
                 let saved_local_scope = self.local_scope.take();
+                // A monomorphized *method* body may name `Self`; bind it to the
+                // concrete instantiation rather than the base declaration.
+                let saved_self_type = self.current_self_type.take();
+                if self_type.is_some() {
+                    self.current_self_type = self_type.clone();
+                }
+                let saved_type_bindings =
+                    std::mem::replace(&mut self.active_type_bindings, type_bindings);
                 self.clear_moved_variables(); // Clear moved variables when entering new function
                 self.local_scope = Some(LocalSymbolScope::new(variables));
 
@@ -668,10 +686,14 @@ impl Generator {
                     Ok(block_type) => block_type,
                     Err(err) => {
                         self.local_scope = saved_local_scope;
+                        self.current_self_type = saved_self_type;
+                        self.active_type_bindings = saved_type_bindings;
                         return Err(err);
                     }
                 };
                 self.local_scope = saved_local_scope;
+                self.current_self_type = saved_self_type;
+                self.active_type_bindings = saved_type_bindings;
 
                 if !diverges {
                     self.coerce_implicit_return(&block_type, &monomorph_return_type, None)?;
@@ -1176,6 +1198,7 @@ impl Generator {
             string_constants: Vec::new(),
             string_constant_ids: std::collections::HashMap::new(),
             current_self_type: None,
+            active_type_bindings: std::collections::HashMap::new(),
             is_compiling_builtin: is_builtin,
             enclosing_type_params: Vec::new(),
             enclosing_type_param_bounds: Vec::new(),

@@ -757,7 +757,9 @@ impl Generator {
             Ok(())
         })?;
         let (conforming_to, conforming_to_args) = match self.symbol_table.get_type(type_id) {
-            TypeDefinition::Enum(e) => (e.conforming_to.clone(), e.conforming_to_args.clone()),
+            TypeDefinition::Enum(e) if e.type_parameters.is_empty() => {
+                (e.conforming_to.clone(), e.conforming_to_args.clone())
+            }
             _ => (Vec::new(), Vec::new()),
         };
         let symbol_id = self
@@ -1102,8 +1104,13 @@ impl Generator {
             }
             Ok(())
         })?;
+        // A generic type's method signatures are placeholders until it is
+        // instantiated, so conformance is checked at each monomorphization
+        // instead (`monomorph.rs::materialize_conformance`).
         let (conforming_to, conforming_to_args) = match self.symbol_table.get_type(type_id) {
-            TypeDefinition::Struct(s) => (s.conforming_to.clone(), s.conforming_to_args.clone()),
+            TypeDefinition::Struct(s) if s.type_parameters.is_empty() => {
+                (s.conforming_to.clone(), s.conforming_to_args.clone())
+            }
             _ => (Vec::new(), Vec::new()),
         };
         let symbol_id = self

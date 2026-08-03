@@ -9,7 +9,7 @@ references from code comments still resolve.
 comments (`p7/src/bytecode/codegen/*.rs`, `radiance_scripting/scripts/im.p7`).
 
 Last updated: 2026-08-03 (every open item below re-verified against `p7-cli`
-on that date; #5 and #27 resolved the same day)
+on that date; #5, #27 and #30 resolved the same day; #29 filed the same day)
 
 ---
 
@@ -33,6 +33,28 @@ them), only the explicit `*` does not.
 
 **Workaround:** rely on auto-borrow — index / call / field-access the box
 directly.
+
+### MEDIUM
+
+#### 29. Generic *types* cannot be instantiated across module boundaries
+A generic struct or enum declared in another module cannot be constructed at
+all — this fails before any method is reachable:
+
+```p7
+import lib;                        // pub struct Wrapper<T>(pub v: T) { ... }
+let w = lib.Wrapper<int>(41);      // Function not found: Wrapper<int>
+```
+
+Generic *functions* cross module boundaries (#28) via the instantiation-request
+registry, but generic *type* instantiation has no equivalent path: the
+monomorphized type is created in the importer's symbol table, while the
+declaration and its methods live in the defining module.
+
+Same-module generic types are fully supported, methods included (see the
+Resolved table, #30).
+
+**Workaround:** declare generic types in the module that instantiates them, or
+export a non-generic wrapper.
 
 ### LOW
 
@@ -81,5 +103,6 @@ citations in source comments.
 | 25 | Default-value expressions survive module import — compiled once as thunks in the defining module (new pass 1c) | `p7/tests/xmodule_defaults.rs`, `p7/tests/default_values.rs`, `yaobow/yaobow/tests/pal3_start_menu_ui_compile.rs` |
 | 26 | IDL `int` returns sign-extend into script (`crosscom/runtime/protosept/src/dispatcher.rs::push_return`) | `radiance_scripting/tests/ui_latch_smoke.rs` |
 | 27 | Structural types (`fn(..)`, tuples, maps, generic protos) usable as type arguments — chiefly `array<fn(..)>`. The recorded diagnosis was wrong: parsing and `get_semantic_type` were always fine; `type_to_parsed_type` stringified any variant it lacked an arm for into an identifier no scope defines, so substitution-driven sites (builtin `array<T>` methods, generic struct/enum/fn monomorphization, cross-module instantiation) failed with `TypeNotFound` at 0:0 while plain indexing worked. The conversion is now total | `p7/tests/structural_type_args.rs`, `p7/tests/xmodule_generics.rs` |
+| 30 | Methods on generic structs and enums — instance, `box`/`refmut` receivers, sibling calls, methods with their own type parameters (turbofish or inferred), static/associated methods, and proto conformance (checked at each instantiation rather than at the declaration, where signatures are still placeholders). Monomorphization used to register a *type* but no symbol, and methods live in a symbol's `children`, so every call fell through to the cross-module path and reported `Function not found`. A type parameter is now also usable in *type* position inside a generic body (`let x: T`, `Wrapper<T>(x)`) | `p7/tests/generic_type_methods.rs` |
 | 28 | Generics usable across module boundaries — qualified turbofish parsing plus instantiation requested from the defining module (see #28a) | `p7/tests/xmodule_generics.rs` |
 | — | Mutability model: `ref<T>` / `refmut<T>`, value-type interior mutation without `box`, value-array mutation | `p7/tests/ref_mutability.rs`, `p7/tests/value_array_mutation.rs`, `tests/test_ref_mut_self.p7`, `tests/test_proto_ref_mut_self.p7` |

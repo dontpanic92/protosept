@@ -302,6 +302,28 @@ impl Generator {
         }
 
         // Same-module generic method: monomorphize locally.
+        let resolved_type_args = self.resolve_type_args(type_args)?;
+
+        // A monomorphized receiver keeps its methods on the base declaration,
+        // and the method's own type arguments follow the type's.
+        if let Some((_base_symbol_id, (symbol_id, mono))) =
+            self.resolve_monomorphized_method(type_id, field, &resolved_type_args, &arguments)?
+        {
+            let param_default_thunks = mono.default_thunks_skipping(1);
+            let ordered_exprs = self.process_arguments(
+                &format!("{}.{}", type_name, field.name),
+                call_line,
+                call_col,
+                arguments,
+                &mono.param_names[1..],
+                &param_default_thunks,
+                None,
+            )?;
+            self.push_typed_argument_list(ordered_exprs, &mono.params[1..], call_line, call_col)?;
+            self.builder.call(symbol_id);
+            return Ok(mono.return_type.clone());
+        }
+
         let type_symbol_id = self
             .symbol_table
             .find_symbol_for_type(type_id)
@@ -319,7 +341,6 @@ impl Generator {
                 pos: field.pos(),
             })?;
 
-        let resolved_type_args = self.resolve_type_args(type_args)?;
         let (_addr, mono_func_id, symbol_id) = self.monomorphize_function(
             func_id,
             resolved_type_args,
@@ -917,8 +938,50 @@ impl Generator {
             return Ok(None);
         }
 
-        // TODO: Handle static methods on generic structs if needed
-        Ok(None)
+        // Static method on a generic struct (or a generic enum member that is
+        // not a variant): the monomorphized type has no symbol of its own, so
+        // resolve on the base declaration and monomorphize at the instantiated
+        // type arguments.
+        let type_id = match concrete_ty {
+            Type::Struct(id) | Type::Enum(id) => id,
+            _ => return Ok(None),
+        };
+        let Expression::FieldAccess { field, .. } = &callee_expr else {
+            return Ok(None);
+        };
+        let field = field.clone();
+        let Some((_base_symbol_id, (symbol_id, mono))) =
+            self.resolve_monomorphized_method(type_id, &field, &[], &arguments)?
+        else {
+            return Ok(None);
+        };
+
+        if mono.is_associated_value {
+            return Err(SemanticError::Other(format!(
+                "Associated value '{}.{}' is accessed without parentheses",
+                base.name, field.name
+            )));
+        }
+        if Self::method_has_self_receiver(&mono) {
+            return Err(SemanticError::Other(format!(
+                "Instance method '{}.{}' cannot be called as a static method",
+                base.name, field.name
+            )));
+        }
+
+        let ordered_exprs = self.process_arguments(
+            &format!("{}.{}", base.name, field.name),
+            field.line,
+            field.col,
+            arguments,
+            &mono.param_names,
+            &mono.default_thunks_skipping(0),
+            None,
+        )?;
+        self.push_typed_argument_list(ordered_exprs, &mono.params, field.line, field.col)?;
+        self.builder.call(symbol_id);
+
+        Ok(Some(mono.return_type.clone()))
     }
 
     /// Tries to generate a module member call (e.g., `io.println(...)`)
@@ -1673,8 +1736,21 @@ impl Generator {
         let type_symbol_id = type_id_opt.and_then(|id| self.symbol_table.find_symbol_for_type(id));
 
         // Try local method resolution first
-        let local_result =
+        let mut owner_symbol_id = type_symbol_id;
+        let mut local_result =
             type_symbol_id.and_then(|sym_id| self.resolve_method(sym_id, field).ok());
+
+        // A monomorphized generic type has a type-table entry but no symbol, so
+        // its methods live on the *base* declaration's symbol. Resolve there and
+        // monomorphize the method at the receiver's type arguments.
+        if local_result.is_none()
+            && let Some(type_id) = type_id_opt
+            && let Some((base_symbol_id, resolved)) =
+                self.resolve_monomorphized_method(type_id, field, &[], &arguments)?
+        {
+            owner_symbol_id = Some(base_symbol_id);
+            local_result = Some(resolved);
+        }
 
         if let Some((method_symbol_id, function_def)) = local_result {
             if !Self::method_has_self_receiver(&function_def) {
@@ -1711,7 +1787,7 @@ impl Generator {
 
             let type_symbol = self
                 .symbol_table
-                .get_symbol(type_symbol_id.unwrap())
+                .get_symbol(owner_symbol_id.unwrap())
                 .unwrap();
 
             let ordered_exprs = self.process_arguments(
@@ -2040,6 +2116,167 @@ impl Generator {
     }
 
     /// Resolves a method symbol and its function definition (local only)
+    /// The `(base type id, type arguments)` a monomorphized struct/enum came
+    /// from. Monomorphization records a *type* but no symbol, and methods live
+    /// in a symbol's `children` map, so method lookup has to be redirected to
+    /// the base declaration.
+    fn monomorphization_origin(&self, type_id: TypeId) -> Option<(TypeId, Vec<Type>)> {
+        match self.symbol_table.get_type(type_id) {
+            TypeDefinition::Struct(s) => s.monomorphization.clone(),
+            TypeDefinition::Enum(e) => e.monomorphization.clone(),
+            TypeDefinition::Proto(_) => None,
+        }
+    }
+
+    /// Resolve `field` as a method of the monomorphized type `type_id`,
+    /// monomorphizing it at the receiver's type arguments.
+    ///
+    /// `extra_type_args` are the method's *own* type arguments, appended after
+    /// the type's: a method declared inside a generic type stores
+    /// `type_parameters` as `enclosing ++ own`, so the two lists concatenate in
+    /// that order.
+    ///
+    /// Returns the base type's symbol id (for diagnostics) together with the
+    /// monomorphized method's symbol and signature, or `None` when `type_id` is
+    /// not a monomorphization or declares no such method.
+    fn resolve_monomorphized_method(
+        &mut self,
+        type_id: TypeId,
+        field: &Identifier,
+        extra_type_args: &[Type],
+        arguments: &[(Option<Identifier>, Expression)],
+    ) -> SaResult<Option<(SymbolId, (SymbolId, crate::semantic::Function))>> {
+        let Some((base_type_id, mut type_args)) = self.monomorphization_origin(type_id) else {
+            return Ok(None);
+        };
+        let Some(base_symbol_id) = self.symbol_table.find_symbol_for_type(base_type_id) else {
+            return Ok(None);
+        };
+        let Ok((_, base_func)) = self.resolve_method(base_symbol_id, field) else {
+            return Ok(None);
+        };
+        let Some(base_func_id) = self
+            .symbol_table
+            .get_symbol(base_symbol_id)
+            .and_then(|s| s.children.get(&field.name).copied())
+            .and_then(|id| self.symbol_table.get_symbol(id))
+            .and_then(|s| s.get_func_id())
+        else {
+            return Ok(None);
+        };
+
+        if extra_type_args.is_empty() && base_func.type_parameters.len() > type_args.len() {
+            type_args.extend(self.infer_method_own_type_args(
+                &base_func,
+                type_args.len(),
+                arguments,
+                field,
+            )?);
+        } else {
+            type_args.extend_from_slice(extra_type_args);
+        }
+
+        let self_type = self.self_type_for(type_id);
+        let (_addr, mono_func_id, symbol_id) = self.monomorphize_function_with_self(
+            base_func_id,
+            type_args,
+            Some(self_type),
+            &field.name,
+            field.line,
+            field.col,
+        )?;
+        let mono = self.symbol_table.get_function(mono_func_id).clone();
+        Ok(Some((base_symbol_id, (symbol_id, mono))))
+    }
+
+    /// Infer a method's *own* type arguments (those after the enclosing type's)
+    /// from the call's arguments, when no turbofish was written.
+    ///
+    /// Deliberately narrow, matching `generate_inferred_generic_call`: a
+    /// parameter must name one of the method's own type parameters directly,
+    /// and the argument's type must be statically evident without generating
+    /// code — the receiver is already on the stack at this point, so arguments
+    /// cannot be emitted early just to observe their types. Anything else asks
+    /// for an explicit turbofish.
+    fn infer_method_own_type_args(
+        &self,
+        base_func: &crate::semantic::Function,
+        enclosing_count: usize,
+        arguments: &[(Option<Identifier>, Expression)],
+        field: &Identifier,
+    ) -> SaResult<Vec<Type>> {
+        let own: Vec<InternedString> = base_func.type_parameters[enclosing_count..].to_vec();
+        let turbofish_hint =
+            || Self::explicit_type_args_required(&field.name.to_string(), field.line, field.col);
+
+        let Some(parsed_params) = base_func.generic_param_types.as_ref() else {
+            return Err(turbofish_hint());
+        };
+        // Skip the receiver, then pair positionally with the call's arguments.
+        let value_params = &parsed_params[1..];
+        if arguments.len() != value_params.len() || arguments.iter().any(|(name, _)| name.is_some())
+        {
+            return Err(turbofish_hint());
+        }
+
+        let mut bindings: std::collections::HashMap<InternedString, Type> =
+            std::collections::HashMap::new();
+        for (parsed, (_, arg)) in value_params.iter().zip(arguments.iter()) {
+            let crate::ast::Type::Identifier(ident) = parsed else {
+                continue;
+            };
+            if !own.contains(&ident.name) {
+                continue;
+            }
+            let Some(arg_ty) = self.static_expression_type(arg) else {
+                return Err(turbofish_hint());
+            };
+            match bindings.get(&ident.name) {
+                Some(bound) if *bound != arg_ty => {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: format!(
+                            "type parameter '{}' of '{}' already inferred as {}",
+                            ident.name,
+                            field.name,
+                            self.type_to_string(bound)
+                        ),
+                        rhs: format!("argument of type {}", self.type_to_string(&arg_ty)),
+                        pos: SourcePos::at(field.line, field.col),
+                    });
+                }
+                _ => {
+                    bindings.insert(ident.name.clone(), arg_ty);
+                }
+            }
+        }
+
+        own.iter()
+            .map(|name| bindings.get(name).cloned().ok_or_else(turbofish_hint))
+            .collect()
+    }
+
+    /// The type of an expression that can be determined without generating any
+    /// code: a literal or a place (local, field, index).
+    fn static_expression_type(&self, expr: &Expression) -> Option<Type> {
+        match expr {
+            Expression::IntegerLiteral(_) => Some(Type::Primitive(PrimitiveType::Int)),
+            Expression::FloatLiteral(_) => Some(Type::Primitive(PrimitiveType::Float)),
+            Expression::BooleanLiteral(_) => Some(Type::Primitive(PrimitiveType::Bool)),
+            Expression::StringLiteral(_) | Expression::InterpolatedString { .. } => {
+                Some(Type::Primitive(PrimitiveType::String))
+            }
+            other => self.infer_place_type(other),
+        }
+    }
+
+    /// `Self` for a method monomorphized against `type_id`.
+    fn self_type_for(&self, type_id: TypeId) -> Type {
+        match self.symbol_table.get_type(type_id) {
+            TypeDefinition::Enum(_) => Type::Enum(type_id),
+            _ => Type::Struct(type_id),
+        }
+    }
+
     fn resolve_method(
         &self,
         type_symbol_id: SymbolId,

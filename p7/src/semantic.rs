@@ -798,6 +798,19 @@ impl SymbolTable {
         symbol_id
     }
 
+    /// Insert a symbol as a child of `parent_id`, regardless of the current
+    /// symbol chain. Used to hang a monomorphized type's methods off its
+    /// synthesized type symbol, which is what the runtime vtable is built from.
+    pub fn insert_symbol_under(&mut self, parent_id: SymbolId, symbol: Symbol) -> SymbolId {
+        let symbol_id = self.symbols.len() as SymbolId;
+        let symbol_name = symbol.name.clone();
+        self.symbols.push(symbol);
+        self.symbols[parent_id as usize]
+            .children
+            .insert(symbol_name, symbol_id);
+        symbol_id
+    }
+
     pub fn find_symbol_in_scope(&self, name: &str) -> Option<SymbolId> {
         for symbol_id in self.symbol_chain.iter().rev() {
             let symbol = &self.symbols[*symbol_id as usize];

@@ -368,6 +368,10 @@ impl Generator {
                     );
                 }
 
+                if let Some(bound) = self.active_type_bindings.get(&identifier.name) {
+                    return Ok(bound.clone());
+                }
+
                 if let Some(ty) = self.symbol_table.find_type_in_scope(&identifier.name) {
                     Ok(ty)
                 } else {
