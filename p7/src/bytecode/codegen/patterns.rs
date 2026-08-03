@@ -115,7 +115,11 @@ impl Generator {
                             }
 
                             let arm_ty = self.generate_expression(arm.expression.clone())?;
-                            self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                            self.validate_match_arm_type(
+                                &mut result_ty,
+                                arm_ty,
+                                arm.expression.source_pos(),
+                            )?;
 
                             if !is_last_arm {
                                 let end_jump = self.builder.next_address();
@@ -198,7 +202,11 @@ impl Generator {
 
                             // Generate arm body
                             let arm_ty = self.generate_expression(arm.expression.clone())?;
-                            self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                            self.validate_match_arm_type(
+                                &mut result_ty,
+                                arm_ty,
+                                arm.expression.source_pos(),
+                            )?;
 
                             if !is_last_arm {
                                 let end_jump = self.builder.next_address();
@@ -288,7 +296,11 @@ impl Generator {
 
                     // Generate arm body
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
-                    self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                    self.validate_match_arm_type(
+                        &mut result_ty,
+                        arm_ty,
+                        arm.expression.source_pos(),
+                    )?;
 
                     if !is_last_arm {
                         let end_jump = self.builder.next_address();
@@ -341,7 +353,11 @@ impl Generator {
 
                     // Generate arm body
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
-                    self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                    self.validate_match_arm_type(
+                        &mut result_ty,
+                        arm_ty,
+                        arm.expression.source_pos(),
+                    )?;
 
                     if !is_last_arm {
                         let end_jump = self.builder.next_address();
@@ -355,7 +371,11 @@ impl Generator {
                     self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
 
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
-                    self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                    self.validate_match_arm_type(
+                        &mut result_ty,
+                        arm_ty,
+                        arm.expression.source_pos(),
+                    )?;
 
                     if !is_last_arm {
                         let end_jump = self.builder.next_address();
@@ -375,7 +395,11 @@ impl Generator {
                     self.bind_pattern_variable(&Some(id.clone()), scrutinee_ty.clone())?;
 
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
-                    self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                    self.validate_match_arm_type(
+                        &mut result_ty,
+                        arm_ty,
+                        arm.expression.source_pos(),
+                    )?;
 
                     if !is_last_arm {
                         let end_jump = self.builder.next_address();
@@ -453,7 +477,11 @@ impl Generator {
                         self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
 
                         let arm_ty = self.generate_expression(arm.expression.clone())?;
-                        self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                        self.validate_match_arm_type(
+                            &mut result_ty,
+                            arm_ty,
+                            arm.expression.source_pos(),
+                        )?;
 
                         if !is_last_arm {
                             let end_jump_address = self.builder.next_address();
@@ -500,7 +528,11 @@ impl Generator {
                     self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
 
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
-                    self.validate_match_arm_type(&mut result_ty, arm_ty)?;
+                    self.validate_match_arm_type(
+                        &mut result_ty,
+                        arm_ty,
+                        arm.expression.source_pos(),
+                    )?;
 
                     if !is_last_arm {
                         let end_jump_address = self.builder.next_address();

@@ -1,5 +1,5 @@
 use crate::ast::{Expression, Identifier};
-use crate::errors::SemanticError;
+use crate::errors::{SemanticError, SourcePos};
 use crate::lexer::{CompoundOp, Token};
 use crate::{
     lexer::TokenType,
@@ -1369,17 +1369,52 @@ impl Generator {
             self.builder
                 .patch_jump_address(jump_to_skip_else_placeholder, end_of_if_address);
 
-            // If both branches produce the same non-Unit type, this is a
-            // value-producing if-expression (e.g. `let x = if c { a } else { b }`).
-            if then_ty != Type::Primitive(PrimitiveType::Unit)
-                && self.types_compatible(&else_ty, &then_ty)
-            {
+            // Spec §9.2: the branches of an `if` expression MUST have identical
+            // types in v1. Falling through to `unit` here used to hide a
+            // mismatch — codegen has already pushed a branch value, so the `if`
+            // was typed `unit` while a real value sat on the stack, and the
+            // error surfaced far away as "implicit return value of type unit"
+            // (or not at all, for `let x = if c { 1 } else { "s" }`). A block
+            // ending in `return`/`throw` is a `unit` block like any other, so it
+            // has to match the opposite branch too.
+            //
+            // The comparison is *identity*, not `types_compatible`: the
+            // widenings that predicate allows (`T` -> `?T`, `box<Concrete>` ->
+            // `box<Proto>`) each need a conversion — `WrapNullable`, proto
+            // boxing — that this single pass cannot emit into an already-emitted
+            // branch. Accepting them produced values that failed later at
+            // runtime ("Comparison on nullable value", "Expected ProtoBoxRef
+            // ... found BoxRef"). A checking context still widens the `if` as a
+            // whole, so `let x: ?int = if c { 1 } else { 2 };` is unaffected.
+            if then_ty != else_ty {
+                return Err(SemanticError::TypeMismatch {
+                    lhs: format!("`if` branch of type {}", self.type_to_string(&then_ty)),
+                    rhs: format!("`else` branch of type {}", self.type_to_string(&else_ty)),
+                    pos: SourcePos::at(pos.0, pos.1),
+                });
+            }
+
+            if then_ty != Type::Primitive(PrimitiveType::Unit) {
                 return Ok(then_ty);
             }
         } else {
             let end_of_if_address = self.builder.next_address();
             self.builder
                 .patch_jump_address(jump_if_false_placeholder, end_of_if_address);
+
+            // Spec §9.2: an `if` without `else` is the statement form and its
+            // block MUST be `unit`. A value-producing block here is never
+            // consumed — `generate_expression_statement` only emits `Pop` when
+            // the *static* type is non-unit — so it leaked one stack slot per
+            // execution.
+            if then_ty != Type::Primitive(PrimitiveType::Unit) {
+                return Err(SemanticError::Other(format!(
+                    "`if` without `else` is the statement form and its block must have type unit, but this one has type {} at line {} column {} - end the block with `;` to discard the value, or add an `else` branch to use the `if` as an expression",
+                    self.type_to_string(&then_ty),
+                    pos.0,
+                    pos.1
+                )));
+            }
         }
 
         Ok(Type::Primitive(PrimitiveType::Unit))

@@ -9,7 +9,8 @@ references from code comments still resolve.
 comments (`p7/src/bytecode/codegen/*.rs`, `radiance_scripting/scripts/im.p7`).
 
 Last updated: 2026-08-03 (every open item below re-verified against `p7-cli`
-on that date; #5, #27, #29, #30 and #31 resolved the same day)
+on that date; #5, #27, #29, #30, #31 and #32 resolved the same day; #32a filed
+the same day)
 
 ---
 
@@ -45,6 +46,31 @@ keyword today (`Unexpected token: Identifier("Lines")`).
 `n.to_string()` fails with `Function not found: Int.to_string`. The only
 int→string conversion is interpolation (`f"{n}"`), which is awkward when
 building strings programmatically.
+
+#### 32a. No expected-type propagation into `if` branches
+Residual limitation of the resolved #32: branch types are compared by identity,
+so a widening that would be legal at a checking site has to be written out in
+each branch.
+
+```p7
+let some: ?int = 7;
+if c { some } else { 1 }            // ERROR: ?int vs int
+if c { some } else { let n: ?int = 1; n }   // OK
+
+let s: box<Shape> = box(Sq(3));
+if c { s } else { box(Tri(5)) }    // ERROR: box<Shape> vs box<Tri>
+```
+
+Both used to be *accepted* and then miscompiled — no `WrapNullable` and no
+proto boxing was emitted for the second branch, so they failed at runtime
+("Comparison on nullable value", "Expected ProtoBoxRef ... found BoxRef").
+Rejecting them is strictly better, but the real fix is to push the expected
+type into both branches (`generate_expression_with_expected_type`) so the
+conversion is emitted where it belongs. `generate_if` takes no expected type
+today.
+
+A checking context still widens the `if` as a whole, so
+`let x: ?int = if c { 1 } else { 2 };` works.
 
 #### 28a. Cross-module generic type arguments from a third module
 Residual limitation of the otherwise-resolved #28: a type argument naming a type
@@ -84,5 +110,6 @@ citations in source comments.
 | 30 | Methods on generic structs and enums — instance, `box`/`refmut` receivers, sibling calls, methods with their own type parameters (turbofish or inferred), static/associated methods, and proto conformance (checked at each instantiation rather than at the declaration, where signatures are still placeholders). Monomorphization used to register a *type* but no symbol, and methods live in a symbol's `children`, so every call fell through to the cross-module path and reported `Function not found`. A type parameter is now also usable in *type* position inside a generic body (`let x: T`, `Wrapper<T>(x)`) | `p7/tests/generic_type_methods.rs` |
 | 29 | Generic *types* across module boundaries — construction, methods, static methods, field defaults and proto dispatch. A generic's method bodies and default expressions name its defining module's symbols, so the importer requests the instantiation from that module (`xgeneric::GenericTypeRequest`), which materializes the type with *all* its methods, and then imports the concrete result. Construction previously read the qualifier as a generic *function* and reported `Function not found: Wrapper<int>` | `p7/tests/xmodule_generic_types.rs` |
 | 31 | Implicit `int -> float` restricted to arithmetic/comparison as spec §15.1.2 says. It had been granted at every checking site *without emitting a conversion*, so `let a: float = 3`, `V(3)`, `array<float> = [0, 1]` and `take(3)` left a raw `Data::Int` in a `float` slot and failed later (`display.float expected float, found Int(3)`). Return sites were the only ones rejecting it, which is why a `float` field default of `0` failed to compile | `p7/tests/int_float_coercion.rs` |
+| 32 | `if` branch typing enforced per spec §9.2. `generate_if` used to fall through to `unit` when the branches disagreed or when there was no `else`, so a mismatch surfaced as a bogus "implicit return value of type unit" at the enclosing function (or silently, for `let x = if c { 1 } else { "s" }`), and a value-producing `if` without `else` leaked a stack slot per execution — `generate_expression_statement` only pops when the *static* type is non-unit. Branch types are now compared by identity: the widenings `types_compatible` allowed (`T` -> `?T`, `box<Concrete>` -> `box<Proto>`) need a conversion this single pass cannot emit into an already-emitted branch, and accepting them miscompiled to runtime failures. A checking context still widens the `if` as a whole. `match` arm mismatches now name types readably instead of `Primitive(Int) != Primitive(String)` | `p7/tests/if_expression_typing.rs` |
 | 28 | Generics usable across module boundaries — qualified turbofish parsing plus instantiation requested from the defining module (see #28a) | `p7/tests/xmodule_generics.rs` |
 | — | Mutability model: `ref<T>` / `refmut<T>`, value-type interior mutation without `box`, value-array mutation | `p7/tests/ref_mutability.rs`, `p7/tests/value_array_mutation.rs`, `tests/test_ref_mut_self.p7`, `tests/test_proto_ref_mut_self.p7` |

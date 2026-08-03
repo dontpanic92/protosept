@@ -661,13 +661,20 @@ impl Generator {
         &self,
         result_ty: &mut Option<Type>,
         arm_ty: Type,
+        pos: Option<SourcePos>,
     ) -> SaResult<()> {
+        // Literal expressions carry no position (`get_pos` yields `(0, 0)`), and
+        // a reported 0:0 is worse than none — it reads as a real location.
+        let pos = pos.filter(|p| p.line != 0 || p.col != 0);
         if let Some(expected_ty) = result_ty {
             if expected_ty != &arm_ty {
                 return Err(SemanticError::TypeMismatch {
-                    lhs: format!("{:?}", expected_ty),
-                    rhs: format!("{:?}", arm_ty),
-                    pos: None,
+                    lhs: format!(
+                        "earlier `match` arm of type {}",
+                        self.type_to_string(expected_ty)
+                    ),
+                    rhs: format!("this arm of type {}", self.type_to_string(&arm_ty)),
+                    pos,
                 });
             }
         } else {
