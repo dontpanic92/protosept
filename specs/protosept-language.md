@@ -707,7 +707,7 @@ through all aliases of the box, and box equality is identity (§6.2.1).
 
 See §10.2 for assignment rules.
 
-**Restriction:** When `xs[i]` is used as a mutable place within an expression, the same expression MUST NOT also perform structural mutation of `xs` (push, pop, insert, remove, or replacement of `xs` itself). This local exclusivity rule prevents element references from being invalidated within a single expression. See §10.2.1.
+**Restriction:** When `xs[i]` is used as a mutable place within an expression, the same expression MUST NOT also perform structural mutation of `xs` (push, pop, insert, remove, or replacement of `xs` itself). This local exclusivity rule prevents element references from being invalidated within a single expression. See §10.2.2.
 
 [[TODO]] specify full boxed-array API (e.g. `push`, `set`, `pop`, `insert`, `remove`) and their signatures.
 
@@ -1550,7 +1550,7 @@ The following are **not** mutable places:
 
 Mutable places are ephemeral and exist only in specific syntactic positions:
 
-- A mutable place may appear as the `place` in an assignment statement `place = expr;` (§10.2).
+- A mutable place may appear as the `place` in an assignment statement `place = expr;` (§10.2) or a compound assignment statement `place op= expr;` (§10.2.1).
 - A mutable place may NOT be stored: there is no first-class mutable-reference value form in v1.
 - A mutable place may NOT be returned from a function.
 
@@ -1698,7 +1698,9 @@ Operator precedence (highest to lowest):
 
 12) Null-coalescing: `??`
 
-13) Assignment: `=` (right-associative). Assignment is a statement form; it does not yield a value.
+13) Assignment: `=` and the compound forms `+=`, `-=`, `*=`, `/=`, `%=`, `&=`,
+    `|=`, `^=` (right-associative). Assignment is a statement form; it does not
+    yield a value.
 
 Notes:
 - `if ... else ...`, `try`, `match`, `loop`, and closure literals (`(...) => ...`) are expression forms written with blocks and bind looser than any operator above.
@@ -2368,7 +2370,7 @@ Statement forms:
 - `throw expr;` (only in functions with `throws` or `throws<E>` effect; §14)
 - `break;` / `break expr;`
 - `continue;`
-- assignment statement (§10.2)
+- assignment statement (§10.2), including compound assignment (§10.2.1)
 - `yield;` (Fiber extension only; §21)
 - declarations where allowed.
 
@@ -2402,7 +2404,50 @@ Rules:
 - Assigning to a field/element reached only through a `ref<T>` (read-only view) is ERROR.
 - Assignment does not produce a value.
 
-#### 10.2.1 Local exclusivity for boxed-array element assignment
+#### 10.2.1 Compound assignment
+
+Form:
+```p7
+place op= expr;
+```
+
+where `op` is one of `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^` (written `+=`, `-=`,
+`*=`, `/=`, `%=`, `&=`, `|=`, `^=`).
+
+`place op= expr` is equivalent to `place = place op expr`, with these rules:
+
+- `place` MUST be a mutable place accepted by `=` (§10.2). The same
+  binding-mutability, interior-mutability and visibility rules apply verbatim.
+- `place op expr` MUST be well-typed under §9.3, and its result type MUST be
+  assignable to the declared type of `place`. Compound assignment performs no
+  additional coercion of its own; in particular `int += float` is an ERROR
+  because the `+` result would be `float`.
+- `op` dispatches exactly like the corresponding binary operator: integer and
+  float intrinsics, `string += string` concatenation, and the builtin operator
+  protos for user-defined types (§9.3.1).
+- **`place` and every one of its subexpressions are evaluated exactly once**,
+  left to right, before `expr`. In `xs[i()] += 1`, `i()` is called once.
+- Compound assignment does not produce a value, and is not permitted in an
+  argument list or a struct update expression (where `name = value` already
+  means "named argument" / "field update").
+
+```p7
+let mut cursor_col = 0;
+cursor_col += 1;              // instead of cursor_col = cursor_col + 1;
+
+let counts = box([0, 0, 0]);
+counts[1] += 5;
+
+let mut flags = 1;
+flags |= 4;
+```
+
+Compound assignment supports place forms 1, 3, 4 and 5 of §10.2 (binding slot,
+field of a mutable place, element of a mutable array, and nested field of an
+array element). The deref form `*b op= expr` is not supported in v1; mutate
+through `b.field` / `b[i]` (auto-borrow) instead.
+
+#### 10.2.2 Local exclusivity for boxed-array element assignment
 
 When the `place` in an assignment is a boxed-array element place (`b[i]` or `b[i].field`), the assignment expression MUST NOT also structurally mutate `b` (e.g., by calling `push`, `pop`, `insert`, or `remove` on `b`, or by assigning to `b` itself). This is a local, expression-scope restriction; it does not require lifetime tracking.
 

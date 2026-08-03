@@ -1,6 +1,6 @@
 use crate::ast::{Expression, Identifier};
 use crate::errors::SemanticError;
-use crate::lexer::Token;
+use crate::lexer::{CompoundOp, Token};
 use crate::{
     lexer::TokenType,
     semantic::{PrimitiveType, Type, TypeDefinition},
@@ -332,6 +332,9 @@ impl Generator {
         if operator.token_type == TokenType::DoubleQuestion {
             return self.generate_null_coalesce(left, right, &operator);
         }
+        if let TokenType::CompoundAssignment(op) = operator.token_type {
+            return self.generate_compound_assignment(left, op, right, &operator);
+        }
         self.generate_binary_operation(left, operator, right)
     }
 
@@ -390,6 +393,377 @@ impl Generator {
                 "Assignment to this expression is not supported".to_string(),
             )),
         }
+    }
+
+    /// Compound assignment (`place op= expr`).
+    ///
+    /// Lowered as `place = place op expr`, but emitted so that the place and
+    /// every one of its subexpressions is evaluated **exactly once** (§10.2):
+    /// the current value is loaded from the place already on the stack (via
+    /// `DUP` for fields, via hidden locals for array elements) rather than by
+    /// re-generating the place expression.
+    fn generate_compound_assignment(
+        &mut self,
+        lhs: Expression,
+        op: CompoundOp,
+        rhs: Expression,
+        operator: &Token,
+    ) -> SaResult<Type> {
+        let bin_op = Token {
+            token_type: op.binary_token_type(),
+            line: operator.line,
+            col: operator.col,
+            length: operator.length,
+        };
+
+        match lhs {
+            Expression::Identifier(identifier) => {
+                self.generate_compound_assign_to_identifier(identifier, rhs, &bin_op, op)
+            }
+            Expression::FieldAccess { object, field } => {
+                self.generate_compound_assign_to_field(*object, field, rhs, &bin_op, op)
+            }
+            Expression::ArrayIndex { array, index, pos } => {
+                self.generate_compound_assign_to_index(*array, *index, rhs, &bin_op, op, pos)
+            }
+            _ => Err(SemanticError::Other(format!(
+                "Compound assignment `{}` to this expression is not supported",
+                op.spelling()
+            ))),
+        }
+    }
+
+    /// Emit `rhs`, apply the binary operator to the already-loaded place value,
+    /// and verify the result is assignable back into the place.
+    fn generate_compound_rhs_and_op(
+        &mut self,
+        place_ty: &Type,
+        rhs: Expression,
+        bin_op: &Token,
+        op: CompoundOp,
+        place_desc: &str,
+    ) -> SaResult<()> {
+        let rhs_ty = self.generate_expression_with_expected_type(rhs, Some(place_ty))?;
+        let result_ty = self.finish_binary_operation(place_ty.clone(), rhs_ty, bin_op)?;
+
+        if !self.types_compatible(&result_ty, place_ty) {
+            return Err(SemanticError::TypeMismatch {
+                lhs: format!("{} has type {}", place_desc, place_ty.to_string()),
+                rhs: format!(
+                    "`{}` produces a value of type {}",
+                    op.spelling(),
+                    result_ty.to_string()
+                ),
+                pos: self.make_pos(bin_op.line, bin_op.col),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn generate_compound_assign_to_identifier(
+        &mut self,
+        identifier: Identifier,
+        rhs: Expression,
+        bin_op: &Token,
+        op: CompoundOp,
+    ) -> SaResult<Type> {
+        if let Some(ref scope) = self.local_scope {
+            if let Some(var_id) = scope.find_variable(&identifier.name) {
+                let lhs_ty = scope.get_variable_type(var_id);
+                if !scope.is_variable_mutable(var_id) {
+                    return Err(SemanticError::Other(format!(
+                        "Cannot assign to immutable variable '{}' (use 'let mut' instead of 'let')",
+                        identifier.name
+                    )));
+                }
+
+                self.builder.ldvar(var_id);
+                let desc = format!("variable '{}'", identifier.name);
+                self.generate_compound_rhs_and_op(&lhs_ty, rhs, bin_op, op, &desc)?;
+                self.builder.stvar(var_id);
+                return Ok(Type::Primitive(PrimitiveType::Unit));
+            }
+
+            if scope.find_param(&identifier.name).is_some() {
+                return Err(SemanticError::Other(format!(
+                    "Cannot assign to immutable parameter '{}' (parameters are always immutable)",
+                    identifier.name
+                )));
+            }
+        }
+
+        if let Some(mod_var) = self.find_module_variable(&identifier.name) {
+            let lhs_ty = mod_var.ty.clone();
+            let is_mutable = mod_var.is_mutable;
+            let var_id = mod_var.var_id;
+
+            if !is_mutable {
+                return Err(SemanticError::Other(format!(
+                    "Cannot assign to immutable module-level binding '{}' (use 'let mut' instead of 'let')",
+                    identifier.name
+                )));
+            }
+
+            self.builder.ldmodvar(var_id);
+            let desc = format!("module-level binding '{}'", identifier.name);
+            self.generate_compound_rhs_and_op(&lhs_ty, rhs, bin_op, op, &desc)?;
+            self.builder.stmodvar(var_id);
+            return Ok(Type::Primitive(PrimitiveType::Unit));
+        }
+
+        Err(SemanticError::VariableNotFound {
+            name: identifier.name.to_string(),
+            pos: self.make_pos(identifier.line, identifier.col),
+        })
+    }
+
+    fn generate_compound_assign_to_field(
+        &mut self,
+        object: Expression,
+        field: Identifier,
+        rhs: Expression,
+        bin_op: &Token,
+        op: CompoundOp,
+    ) -> SaResult<Type> {
+        // Cross-module module-level binding: `module.VAR op= expr`.
+        if let Expression::Identifier(ref ident) = object
+            && let Some(sym_id) = self.symbol_table.find_symbol_in_scope(&ident.name)
+            && let Some(sym) = self.symbol_table.get_symbol(sym_id)
+            && let crate::semantic::SymbolKind::Module(module_id) = sym.kind
+            && let Some(module_info) = self.symbol_table.get_module(module_id)
+        {
+            let module_path = module_info.path.clone();
+            if let Some(mod_var) = self.resolve_module_variable(&module_path, &field.name) {
+                let raw_ty = mod_var.ty.clone();
+                let is_mutable = mod_var.is_mutable;
+
+                if !is_mutable {
+                    return Err(SemanticError::Other(format!(
+                        "Cannot assign to immutable module-level binding '{}.{}' (it is declared as 'pub let', not 'pub let mut')",
+                        ident.name, field.name
+                    )));
+                }
+
+                let imported_module = self.imported_modules.get(&module_path).unwrap().clone();
+                let mut type_map = std::collections::HashMap::new();
+                let lhs_ty = self.map_type_from_module(&imported_module, &raw_ty, &mut type_map)?;
+
+                let mod_path_sid = self.add_string_constant(&module_path);
+                let var_name_sid = self.add_string_constant(&field.name);
+                self.builder.ldextmodvar(mod_path_sid, var_name_sid);
+
+                let desc = format!("module-level binding '{}.{}'", ident.name, field.name);
+                self.generate_compound_rhs_and_op(&lhs_ty, rhs, bin_op, op, &desc)?;
+
+                self.builder.stextmodvar(mod_path_sid, var_name_sid);
+                return Ok(Type::Primitive(PrimitiveType::Unit));
+            }
+
+            if let Some(imported) = self.imported_modules.get(&module_path)
+                && imported
+                    .module_variables
+                    .iter()
+                    .any(|v| v.name == field.name && !v.is_pub)
+            {
+                return Err(SemanticError::Other(format!(
+                    "Module variable '{}' in module '{}' is private (add 'pub' to make it accessible)",
+                    field.name, module_path
+                )));
+            }
+        }
+
+        let object_ty = self.generate_expression(object.clone())?;
+
+        let writable = match &object_ty {
+            Type::BoxType(_) | Type::RefMut(_) => true,
+            Type::Reference(_) => false,
+            _ => self.is_mutable_place(&object),
+        };
+        if !writable {
+            return Err(SemanticError::Other(format!(
+                "Cannot assign to field '{}' of '{}': it is not a mutable place (the base must be a `let mut` binding, a `box<T>`, or a `refmut<T>`; a `ref<T>` is read-only)",
+                field.name,
+                object.get_name()
+            )));
+        }
+
+        let struct_type_id = self.extract_struct_type_id(&object_ty, &field)?;
+
+        let udt = self.symbol_table.get_type(struct_type_id);
+        let TypeDefinition::Struct(struct_def) = udt else {
+            unimplemented!("Internal error: Type ID resolved to non-Struct UDT");
+        };
+
+        let Some((idx, (_fname, ftype))) = struct_def
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_i, (fname, _))| fname == &field.name)
+        else {
+            return Err(SemanticError::TypeMismatch {
+                lhs: format!(
+                    "Struct instance '{}: {}'",
+                    object.get_name(),
+                    struct_def.qualified_name
+                ),
+                rhs: format!("Unknown field '.{}' on struct", field.name),
+                pos: self.make_pos(field.line, field.col),
+            });
+        };
+
+        self.ensure_struct_field_visible(struct_def, idx, &field.name, field.line, field.col)?;
+        let field_type = ftype.clone();
+        let idx = idx as u32;
+
+        // Stack: [obj] -> [obj, obj] -> [obj, old]
+        self.builder.dup();
+        self.builder.ldfield(idx);
+
+        let desc = format!("field '{}'", field.name);
+        self.generate_compound_rhs_and_op(&field_type, rhs, bin_op, op, &desc)?;
+
+        // Stack: [obj, new] -> []
+        self.builder.stfield(idx);
+        Ok(Type::Primitive(PrimitiveType::Unit))
+    }
+
+    /// `a[i] op= expr` for a boxed array (`box<array<T>>`) or a `let mut` value
+    /// array local. The base and the index expression are each evaluated once;
+    /// the index and the computed value are parked in hidden locals so that the
+    /// operands can be re-pushed in the order `array.set` expects.
+    fn generate_compound_assign_to_index(
+        &mut self,
+        array: Expression,
+        index: Expression,
+        rhs: Expression,
+        bin_op: &Token,
+        op: CompoundOp,
+        pos: (usize, usize),
+    ) -> SaResult<Type> {
+        let (line, col) = pos;
+
+        if self.local_scope.is_none() {
+            return Err(SemanticError::Other(format!(
+                "Compound assignment `{}` to an array element is only supported inside a function",
+                op.spelling()
+            )));
+        }
+
+        let base_var_id = match &array {
+            Expression::Identifier(id) => self
+                .local_scope
+                .as_ref()
+                .and_then(|scope| scope.find_variable(&id.name)),
+            _ => None,
+        };
+
+        let array_ty = self.generate_expression(array.clone())?;
+
+        enum IndexTarget {
+            Boxed,
+            ValueLocal(u32),
+        }
+
+        let (element_type, target) = match &array_ty {
+            Type::BoxType(inner) => match inner.as_ref() {
+                Type::Array(elem_type) => (elem_type.as_ref().clone(), IndexTarget::Boxed),
+                other => {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: "box<array<T>>".to_string(),
+                        rhs: self.type_to_string(other),
+                        pos: self.make_pos(line, col),
+                    });
+                }
+            },
+            Type::Array(elem_type) => {
+                if !self.is_mutable_place(&array) {
+                    return Err(SemanticError::Other(format!(
+                        "Cannot assign to index of '{}': it is not a mutable place (use a `let mut` array, or a `box<array<T>>`)",
+                        array.get_name()
+                    )));
+                }
+                let Some(var_id) = base_var_id else {
+                    return Err(SemanticError::Other(format!(
+                        "Element assignment to the value array '{}' is only supported when it is a `let mut` local; use `box<array<T>>` for nested or handle-rooted arrays",
+                        array.get_name()
+                    )));
+                };
+                (elem_type.as_ref().clone(), IndexTarget::ValueLocal(var_id))
+            }
+            _ => {
+                return Err(SemanticError::Other(format!(
+                    "Cannot assign to index of '{}': expected an array (`box<array<T>>` or a `let mut` array)",
+                    array.get_name()
+                )));
+            }
+        };
+
+        let n = self.compound_assign_counter;
+        self.compound_assign_counter = self.compound_assign_counter.wrapping_add(1);
+        let idx_var = self.add_hidden_local(
+            format!("$cassign_idx_{}", n),
+            Type::Primitive(PrimitiveType::Int),
+        )?;
+        let val_var = self.add_hidden_local(format!("$cassign_val_{}", n), element_type.clone())?;
+
+        // Stack: [base] -> [base, base]
+        self.builder.dup();
+        if matches!(target, IndexTarget::Boxed) {
+            // `array.index` reads through a plain array value, not a box handle.
+            self.builder.box_deref();
+        }
+
+        // Evaluate the index exactly once and stash it: [base, arr, idx] -> [base, arr]
+        let index_ty = self.generate_expression(index)?;
+        if index_ty != Type::Primitive(PrimitiveType::Int) {
+            return Err(SemanticError::TypeMismatch {
+                lhs: "int".to_string(),
+                rhs: self.type_to_string(&index_ty),
+                pos: self.make_pos(line, col),
+            });
+        }
+        self.builder.stvar(idx_var);
+
+        // [base, arr] -> [base, arr, idx] -> [base, old]
+        self.builder.ldvar(idx_var);
+        let index_fn = self.add_string_constant("array.index");
+        self.builder.call_host_function(index_fn);
+
+        let desc = format!("element of '{}'", array.get_name());
+        self.generate_compound_rhs_and_op(&element_type, rhs, bin_op, op, &desc)?;
+
+        // [base, new] -> [base] -> [base, idx, new]
+        self.builder.stvar(val_var);
+        self.builder.ldvar(idx_var);
+        self.builder.ldvar(val_var);
+
+        match target {
+            IndexTarget::Boxed => {
+                let string_id = self.add_string_constant("array.set");
+                self.builder.call_host_function(string_id);
+                self.builder.pop();
+            }
+            IndexTarget::ValueLocal(var_id) => {
+                let string_id = self.add_string_constant("array.set_in_place");
+                self.builder.call_host_function(string_id);
+                self.builder.stvar(var_id);
+            }
+        }
+
+        Ok(Type::Primitive(PrimitiveType::Unit))
+    }
+
+    /// Bind a compiler-synthesized local (`$`-prefixed, never nameable from
+    /// source) in the current function scope.
+    fn add_hidden_local(&mut self, name: String, ty: Type) -> SaResult<u32> {
+        self.local_scope
+            .as_mut()
+            .ok_or_else(|| {
+                SemanticError::Other("internal error: no local scope for hidden local".to_string())
+            })?
+            .add_variable(name.clone().into(), ty, true)
+            .map_err(|_| SemanticError::Other(format!("failed to bind {}", name)))
     }
 
     fn generate_assignment_to_identifier(
@@ -713,15 +1087,6 @@ impl Generator {
         operator: Token,
         right: Expression,
     ) -> SaResult<Type> {
-        let is_comparison = matches!(
-            operator.token_type,
-            TokenType::Equals
-                | TokenType::NotEquals
-                | TokenType::GreaterThan
-                | TokenType::GreaterThanOrEqual
-                | TokenType::LessThan
-                | TokenType::LessThanOrEqual
-        );
         let is_equality = matches!(
             operator.token_type,
             TokenType::Equals | TokenType::NotEquals
@@ -763,6 +1128,33 @@ impl Generator {
 
         let lhs_ty = self.generate_expression(left)?;
         let rhs_ty = self.generate_expression(right)?;
+
+        self.finish_binary_operation(lhs_ty, rhs_ty, &operator)
+    }
+
+    /// Type-check and emit a binary operation whose two operands have already
+    /// been generated onto the stack (`[lhs, rhs]`). Shared by ordinary binary
+    /// expressions and by compound assignment, which loads the place value
+    /// itself before evaluating the right-hand side.
+    pub(in crate::bytecode::codegen) fn finish_binary_operation(
+        &mut self,
+        lhs_ty: Type,
+        rhs_ty: Type,
+        operator: &Token,
+    ) -> SaResult<Type> {
+        let is_comparison = matches!(
+            operator.token_type,
+            TokenType::Equals
+                | TokenType::NotEquals
+                | TokenType::GreaterThan
+                | TokenType::GreaterThanOrEqual
+                | TokenType::LessThan
+                | TokenType::LessThanOrEqual
+        );
+        let is_equality = matches!(
+            operator.token_type,
+            TokenType::Equals | TokenType::NotEquals
+        );
 
         let is_bitwise = matches!(
             operator.token_type,

@@ -402,6 +402,30 @@ impl Parser {
 
             let expr = self.parse_expression()?;
 
+            if let Expression::Binary {
+                operator:
+                    Token {
+                        token_type: TokenType::CompoundAssignment(op),
+                        line,
+                        col,
+                        ..
+                    },
+                ..
+            } = &expr
+            {
+                return Err(ParseError::Other {
+                    message: format!(
+                        "compound assignment `{}` is not allowed in an argument list",
+                        op.spelling()
+                    ),
+                    pos: Some(SourcePos {
+                        line: *line,
+                        col: *col,
+                        module: None,
+                    }),
+                });
+            }
+
             let arg = if let Expression::Binary {
                 left,
                 operator:
@@ -462,6 +486,25 @@ impl Parser {
                 break; // trailing comma
             }
             let field_name = self.parse_identifier()?;
+            if let Some(Token {
+                token_type: TokenType::CompoundAssignment(op),
+                line,
+                col,
+                ..
+            }) = self.peek()
+            {
+                return Err(ParseError::Other {
+                    message: format!(
+                        "compound assignment `{}` is not allowed in a struct update expression",
+                        op.spelling()
+                    ),
+                    pos: Some(SourcePos {
+                        line: *line,
+                        col: *col,
+                        module: None,
+                    }),
+                });
+            }
             self.consume_match(TokenType::Assignment)?;
             let value = self.parse_expression()?;
             updates.push((field_name, value));
@@ -499,6 +542,7 @@ impl Parser {
     fn get_precedence(token_type: &TokenType) -> u8 {
         match token_type {
             TokenType::Assignment => 1,
+            TokenType::CompoundAssignment(_) => 1,
             TokenType::DoubleQuestion => 2, // null-coalescing
             TokenType::Or => 3,
             TokenType::And => 4,

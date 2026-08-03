@@ -1,0 +1,68 @@
+// Compound assignment operators: += -= *= /= %= &= |= ^=
+// (language gap #5). Lowered as `place = place op expr` with the place and its
+// subexpressions evaluated exactly once.
+import test.test;
+
+struct P(pub x: int = 0, pub y: int = 0);
+
+@test(expected_type = "int", expected_value = "5")
+fn test_local_add_assign() -> int {
+    let mut a = 1;
+    a += 4;
+    a
+}
+
+@test(expected_type = "int", expected_value = "1")
+fn test_local_arithmetic_chain() -> int {
+    let mut a = 10;
+    a -= 4;    // 6
+    a *= 7;    // 42
+    a /= 4;    // 10
+    a %= 3;    // 1
+    a
+}
+
+@test(expected_type = "int", expected_value = "6")
+fn test_local_bitwise() -> int {
+    let mut a = 12;
+    a &= 10;   // 8
+    a |= 6;    // 14
+    a ^= 8;    // 6
+    a
+}
+
+@test(expected_type = "int", expected_value = "10")
+fn test_accumulator_loop() -> int {
+    let mut total = 0;
+    let mut i = 0;
+    while i < 5 {
+        total += i;
+        i += 1;
+    }
+    total
+}
+
+@test(expected_type = "int", expected_value = "21")
+fn test_struct_field() -> int {
+    let p = box(P(1, 2));
+    p.x += 10;
+    p.y *= 5;
+    p.x + p.y
+}
+
+@test(expected_type = "int", expected_value = "19")
+fn test_array_element() -> int {
+    let xs = box([1, 2, 3]);
+    xs[0] += 10;
+    xs[1] *= 4;
+    xs[2] -= 3;
+    xs[0] + xs[1] + xs[2]
+}
+
+@test(expected_type = "string", expected_value = "abcde")
+fn test_string_append() -> string {
+    let mut s = "ab";
+    s += "cd";
+    s += "e";
+    s
+}

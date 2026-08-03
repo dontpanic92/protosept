@@ -65,6 +65,7 @@ pub enum TokenType {
     Caret,
     Not,
     Assignment,
+    CompoundAssignment(CompoundOp),
     Question,
     DoubleQuestion,
     Exclamation,
@@ -95,6 +96,51 @@ pub enum InterpolatedStringPart {
     Expr(InternedString),
 }
 
+/// The arithmetic / bitwise operator carried by a compound assignment token
+/// (`a += b`, `a &= b`, …). Each variant maps 1:1 onto the corresponding binary
+/// operator token, which is what compound assignment lowers to.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum CompoundOp {
+    Plus,
+    Minus,
+    Multiply,
+    Divide,
+    Percent,
+    Ampersand,
+    Pipe,
+    Caret,
+}
+
+impl CompoundOp {
+    /// The binary operator token this compound assignment computes with.
+    pub fn binary_token_type(self) -> TokenType {
+        match self {
+            CompoundOp::Plus => TokenType::Plus,
+            CompoundOp::Minus => TokenType::Minus,
+            CompoundOp::Multiply => TokenType::Multiply,
+            CompoundOp::Divide => TokenType::Divide,
+            CompoundOp::Percent => TokenType::Percent,
+            CompoundOp::Ampersand => TokenType::Ampersand,
+            CompoundOp::Pipe => TokenType::Pipe,
+            CompoundOp::Caret => TokenType::Caret,
+        }
+    }
+
+    /// The source spelling of the compound operator, for diagnostics.
+    pub fn spelling(self) -> &'static str {
+        match self {
+            CompoundOp::Plus => "+=",
+            CompoundOp::Minus => "-=",
+            CompoundOp::Multiply => "*=",
+            CompoundOp::Divide => "/=",
+            CompoundOp::Percent => "%=",
+            CompoundOp::Ampersand => "&=",
+            CompoundOp::Pipe => "|=",
+            CompoundOp::Caret => "^=",
+        }
+    }
+}
+
 impl TokenType {
     pub fn discriminant(&self) -> std::mem::Discriminant<TokenType> {
         std::mem::discriminant(self)
@@ -103,13 +149,77 @@ impl TokenType {
 
 #[cfg(test)]
 mod tests {
-    use super::{InterpolatedStringPart, Lexer, LexerError, TokenType};
+    use super::{CompoundOp, InterpolatedStringPart, Lexer, LexerError, TokenType};
 
     fn next_token_type(input: &str) -> TokenType {
         let mut lexer = Lexer::new(input.to_string());
         let token = lexer.next_token();
         assert_eq!(lexer.errors, Vec::<LexerError>::new());
         token.token_type
+    }
+
+    #[test]
+    fn compound_assignment_operators_are_lexed() {
+        assert_eq!(
+            next_token_type("+="),
+            TokenType::CompoundAssignment(CompoundOp::Plus)
+        );
+        assert_eq!(
+            next_token_type("-="),
+            TokenType::CompoundAssignment(CompoundOp::Minus)
+        );
+        assert_eq!(
+            next_token_type("*="),
+            TokenType::CompoundAssignment(CompoundOp::Multiply)
+        );
+        assert_eq!(
+            next_token_type("/="),
+            TokenType::CompoundAssignment(CompoundOp::Divide)
+        );
+        assert_eq!(
+            next_token_type("%="),
+            TokenType::CompoundAssignment(CompoundOp::Percent)
+        );
+        assert_eq!(
+            next_token_type("&="),
+            TokenType::CompoundAssignment(CompoundOp::Ampersand)
+        );
+        assert_eq!(
+            next_token_type("|="),
+            TokenType::CompoundAssignment(CompoundOp::Pipe)
+        );
+        assert_eq!(
+            next_token_type("^="),
+            TokenType::CompoundAssignment(CompoundOp::Caret)
+        );
+    }
+
+    #[test]
+    fn compound_assignment_does_not_shadow_existing_operators() {
+        assert_eq!(next_token_type("+"), TokenType::Plus);
+        assert_eq!(next_token_type("-"), TokenType::Minus);
+        assert_eq!(next_token_type("->"), TokenType::RightArrow);
+        assert_eq!(next_token_type("*"), TokenType::Multiply);
+        assert_eq!(next_token_type("/"), TokenType::Divide);
+        assert_eq!(next_token_type("// a comment\n%"), TokenType::Percent);
+        assert_eq!(next_token_type("/* a comment */%"), TokenType::Percent);
+        assert_eq!(next_token_type("&"), TokenType::Ampersand);
+        assert_eq!(next_token_type("&&"), TokenType::And);
+        assert_eq!(next_token_type("|"), TokenType::Pipe);
+        assert_eq!(next_token_type("||"), TokenType::Or);
+        assert_eq!(next_token_type("^"), TokenType::Caret);
+        assert_eq!(next_token_type("="), TokenType::Assignment);
+        assert_eq!(next_token_type("=="), TokenType::Equals);
+        assert_eq!(next_token_type("!="), TokenType::NotEquals);
+        assert_eq!(next_token_type(">="), TokenType::GreaterThanOrEqual);
+        assert_eq!(next_token_type("<="), TokenType::LessThanOrEqual);
+    }
+
+    #[test]
+    fn compound_assignment_token_length_is_two() {
+        let mut lexer = Lexer::new("+=".to_string());
+        let token = lexer.next_token();
+        assert_eq!(token.length, 2);
     }
 
     #[test]
@@ -678,24 +788,42 @@ impl Lexer {
         let token_type = match self.peek_char() {
             Some('+') => {
                 self.read_char();
-                TokenType::Plus
+                if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Plus)
+                } else {
+                    TokenType::Plus
+                }
             }
             Some('-') => {
                 self.read_char();
                 if self.peek_char() == Some('>') {
                     self.read_char();
                     TokenType::RightArrow
+                } else if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Minus)
                 } else {
                     TokenType::Minus
                 }
             }
             Some('*') => {
                 self.read_char();
-                TokenType::Multiply
+                if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Multiply)
+                } else {
+                    TokenType::Multiply
+                }
             }
             Some('%') => {
                 self.read_char();
-                TokenType::Percent
+                if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Percent)
+                } else {
+                    TokenType::Percent
+                }
             }
             Some('/') => {
                 self.read_char();
@@ -717,6 +845,9 @@ impl Lexer {
                         self.read_char();
                     }
                     return self.next_token();
+                } else if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Divide)
                 } else {
                     TokenType::Divide
                 }
@@ -774,6 +905,9 @@ impl Lexer {
                 if self.peek_char() == Some('&') {
                     self.read_char();
                     TokenType::And
+                } else if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Ampersand)
                 } else {
                     TokenType::Ampersand
                 }
@@ -783,13 +917,21 @@ impl Lexer {
                 if self.peek_char() == Some('|') {
                     self.read_char();
                     TokenType::Or
+                } else if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Pipe)
                 } else {
                     TokenType::Pipe
                 }
             }
             Some('^') => {
                 self.read_char();
-                TokenType::Caret
+                if self.peek_char() == Some('=') {
+                    self.read_char();
+                    TokenType::CompoundAssignment(CompoundOp::Caret)
+                } else {
+                    TokenType::Caret
+                }
             }
             Some(',') => {
                 self.read_char();

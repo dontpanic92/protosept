@@ -147,6 +147,9 @@ pub struct Generator {
     // Counter for synthesizing unique hidden-local names in `for-in` loops
     // (`$for_arr_N`, `$for_len_N`, `$for_i_N`).
     pub(super) for_in_counter: u32,
+    // Counter for synthesizing unique hidden-local names used by compound
+    // assignment to an array element (`$cassign_idx_N`, `$cassign_val_N`).
+    pub(super) compound_assign_counter: u32,
     // Default expressions queued during declaration processing, compiled into
     // thunks in pass 1c (see `defaults.rs`).
     pub(in crate::bytecode) pending_defaults: Vec<defaults::PendingDefault>,
@@ -249,6 +252,7 @@ impl Generator {
             seen_foreign_type_tags: std::collections::HashMap::new(),
             sam_anon_counter: 0,
             for_in_counter: 0,
+            compound_assign_counter: 0,
             pending_defaults: Vec::new(),
             default_thunk_counter: 0,
             default_thunk_symbols: std::collections::HashMap::new(),
@@ -1180,6 +1184,7 @@ impl Generator {
             seen_foreign_type_tags: std::collections::HashMap::new(),
             sam_anon_counter: 0,
             for_in_counter: 0,
+            compound_assign_counter: 0,
             pending_defaults: Vec::new(),
             default_thunk_counter: 0,
             default_thunk_symbols: std::collections::HashMap::new(),
