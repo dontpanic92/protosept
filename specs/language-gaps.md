@@ -9,7 +9,7 @@ references from code comments still resolve.
 comments (`p7/src/bytecode/codegen/*.rs`, `radiance_scripting/scripts/im.p7`).
 
 Last updated: 2026-08-03 (every open item below re-verified against `p7-cli`
-on that date; #5 resolved the same day)
+on that date; #5 and #27 resolved the same day)
 
 ---
 
@@ -34,30 +34,6 @@ them), only the explicit `*` does not.
 **Workaround:** rely on auto-borrow — index / call / field-access the box
 directly.
 
-#### 27. `array<fn(...)>` does not resolve
-An array whose element type is a *function type* fails to type-check,
-regardless of arity or return type:
-
-```p7
-fn run(items: array<fn()>) { ... }              // TypeNotFound { name: "fn() -> unit" }
-fn run(items: array<fn(int)>) { ... }           // TypeNotFound { name: "fn(int) -> unit" }
-fn run(items: array<fn(int) -> int>) { ... }    // TypeNotFound { name: "fn(int) -> int" }
-let xs: array<fn(int)> = [];                    // same
-```
-
-A bare `fn(...)` **parameter** or struct field works; only the *array element*
-position fails, because the normalized function-type spelling is never
-registered as a resolvable type name.
-
-> This is broader than originally recorded: the earlier claim that
-> `array<fn(int)>` worked no longer holds (re-verified 2026-08-03). The
-> index-driven helper in `radiance_scripting/scripts/im.p7` survives only
-> because it passes a *single* `fn(int)` closure, not an array of them.
-
-Encountered while adding a table helper taking a list of cell-drawing closures.
-Heterogeneous cell lists still have to be written as an explicit
-`ui.table(...)` body with manual `table_next_column()` calls.
-
 ### LOW
 
 #### 3. No type aliases
@@ -73,7 +49,16 @@ building strings programmatically.
 #### 28a. Cross-module generic type arguments from a third module
 Residual limitation of the otherwise-resolved #28: a type argument naming a type
 from a *third* module is rendered by qualified name into the defining module's
-namespace, so it resolves only if that module also imports the type.
+namespace, so it resolves only if that module also imports the type. Since #27
+this also covers a third-module type reached *through* a structural type
+argument (`fn(third.T)`, `(third.T, int)`, `HashMap<string, third.T>`).
+
+Underlying cause for both: generic substitution runs in the parsed-AST domain,
+so every concrete type argument round-trips
+`semantic::Type -> ast::Type -> semantic::Type`. Substituting in the semantic
+domain directly would remove the round-trip (and this limitation) but touches
+every monomorphization path plus the cross-module request registry, which keys
+on parsed-type spellings.
 
 ---
 
@@ -95,5 +80,6 @@ citations in source comments.
 | 24 | `Copy` proto is declarable (`struct[Copy] ...`) — marker declared in `builtin.p7` | `p7/tests/copy_proto.rs` |
 | 25 | Default-value expressions survive module import — compiled once as thunks in the defining module (new pass 1c) | `p7/tests/xmodule_defaults.rs`, `p7/tests/default_values.rs`, `yaobow/yaobow/tests/pal3_start_menu_ui_compile.rs` |
 | 26 | IDL `int` returns sign-extend into script (`crosscom/runtime/protosept/src/dispatcher.rs::push_return`) | `radiance_scripting/tests/ui_latch_smoke.rs` |
+| 27 | Structural types (`fn(..)`, tuples, maps, generic protos) usable as type arguments — chiefly `array<fn(..)>`. The recorded diagnosis was wrong: parsing and `get_semantic_type` were always fine; `type_to_parsed_type` stringified any variant it lacked an arm for into an identifier no scope defines, so substitution-driven sites (builtin `array<T>` methods, generic struct/enum/fn monomorphization, cross-module instantiation) failed with `TypeNotFound` at 0:0 while plain indexing worked. The conversion is now total | `p7/tests/structural_type_args.rs`, `p7/tests/xmodule_generics.rs` |
 | 28 | Generics usable across module boundaries — qualified turbofish parsing plus instantiation requested from the defining module (see #28a) | `p7/tests/xmodule_generics.rs` |
 | — | Mutability model: `ref<T>` / `refmut<T>`, value-type interior mutation without `box`, value-array mutation | `p7/tests/ref_mutability.rs`, `p7/tests/value_array_mutation.rs`, `tests/test_ref_mut_self.p7`, `tests/test_proto_ref_mut_self.p7` |

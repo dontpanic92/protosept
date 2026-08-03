@@ -537,7 +537,18 @@ impl Generator {
         Ok((0xFFFFFFFF, new_func_id, symbol_id))
     }
 
-    /// Convert a semantic Type to a ParsedType (for substitution purposes)
+    /// Convert a semantic Type to a ParsedType (for substitution purposes).
+    ///
+    /// Generic substitution happens in the *parsed* domain (see
+    /// `substitute_parsed_type`), so every concrete type argument has to make
+    /// the round trip back through `get_semantic_type`. This conversion must
+    /// therefore be **total**: a variant rendered as a plain identifier that no
+    /// scope defines resurfaces as `TypeNotFound` at line 0 column 0, far from
+    /// the real call site (`specs/language-gaps.md` #27 — `array<fn(..)>`,
+    /// `array<(T, U)>`, `array<box<Proto<T>>>` and generic instantiations at
+    /// those type arguments all failed that way). The match is deliberately
+    /// exhaustive so a new `Type` variant is a compile error rather than a
+    /// mystery diagnostic.
     pub(super) fn type_to_parsed_type(&self, ty: &Type) -> ParsedType {
         match ty {
             Type::Primitive(p) => {
@@ -566,6 +577,7 @@ impl Generator {
             Type::Reference(inner) => {
                 ParsedType::Reference(Box::new(self.type_to_parsed_type(inner)))
             }
+            Type::RefMut(inner) => ParsedType::RefMut(Box::new(self.type_to_parsed_type(inner))),
             Type::Array(inner) => ParsedType::Array(Box::new(self.type_to_parsed_type(inner))),
             Type::BoxType(inner) => ParsedType::Generic {
                 base: Identifier {
@@ -644,16 +656,47 @@ impl Generator {
             Type::Nullable(inner) => {
                 ParsedType::Nullable(Box::new(self.type_to_parsed_type(inner)))
             }
-            _ => {
-                // For other types (Tuple, Map, Function), create a simple
-                // identifier as a last resort. These were not previously
-                // exercised by the array-method substitution path.
-                ParsedType::Identifier(Identifier {
-                    name: InternedString::from(ty.to_string()),
+            Type::ProtoGeneric { base, args } => {
+                // Same round-trip requirement as `Type::Proto`, with the type
+                // arguments carried along so `get_semantic_type` rebuilds a
+                // `ProtoGeneric` rather than the bare base proto.
+                let name = match self.symbol_table.get_type(*base) {
+                    TypeDefinition::Proto(p) => p.qualified_name.clone(),
+                    _ => InternedString::from(format!("proto_{}", base)),
+                };
+                ParsedType::Generic {
+                    base: Identifier {
+                        name,
+                        line: SYNTHETIC_LINE,
+                        col: SYNTHETIC_COL,
+                    },
+                    type_args: args.iter().map(|a| self.type_to_parsed_type(a)).collect(),
+                }
+            }
+            Type::Function {
+                params,
+                return_type,
+            } => ParsedType::Function {
+                param_types: params.iter().map(|p| self.type_to_parsed_type(p)).collect(),
+                return_type: Box::new(self.type_to_parsed_type(return_type)),
+            },
+            Type::Tuple(elements) => ParsedType::Tuple(
+                elements
+                    .iter()
+                    .map(|t| self.type_to_parsed_type(t))
+                    .collect(),
+            ),
+            Type::Map(key, value) => ParsedType::Generic {
+                base: Identifier {
+                    name: InternedString::from("HashMap"),
                     line: SYNTHETIC_LINE,
                     col: SYNTHETIC_COL,
-                })
-            }
+                },
+                type_args: vec![
+                    self.type_to_parsed_type(key),
+                    self.type_to_parsed_type(value),
+                ],
+            },
         }
     }
 

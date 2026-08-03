@@ -101,3 +101,47 @@ pub fn entry() -> int {
 "#;
     assert_eq!(run_entry(user, &[("genlib", GENLIB)]), Data::Int(1));
 }
+
+#[test]
+fn xmod_generic_instantiated_at_a_function_type() {
+    // The instantiation request renders its type arguments back into parsed
+    // types (`type_to_parsed_type`) so the *defining* module can resolve them.
+    // Function types used to stringify into an identifier no scope defines —
+    // `specs/language-gaps.md` #27.
+    let user = r#"
+import genlib;
+pub fn entry() -> int {
+    let f = genlib.identity<fn(int) -> int>((x: int) => x + 1);
+    f(41)
+}
+"#;
+    assert_eq!(run_entry(user, &[("genlib", GENLIB)]), Data::Int(42));
+}
+
+#[test]
+fn xmod_generic_function_type_arities_do_not_collide() {
+    // Two instantiations differing only in the shape of their function type
+    // argument must produce two distinct requests (the request key is built
+    // from the rendered parsed types).
+    let user = r#"
+import genlib;
+pub fn entry() -> int {
+    let f = genlib.identity<fn(int) -> int>((x: int) => x + 1);
+    let g = genlib.identity<fn(int, int) -> int>((x: int, y: int) => x + y);
+    f(1) + g(10, 30)
+}
+"#;
+    assert_eq!(run_entry(user, &[("genlib", GENLIB)]), Data::Int(42));
+}
+
+#[test]
+fn xmod_generic_instantiated_at_a_tuple_type() {
+    let user = r#"
+import genlib;
+pub fn entry() -> int {
+    let t = genlib.identity<(int, int)>((40, 2));
+    t.0 + t.1
+}
+"#;
+    assert_eq!(run_entry(user, &[("genlib", GENLIB)]), Data::Int(42));
+}

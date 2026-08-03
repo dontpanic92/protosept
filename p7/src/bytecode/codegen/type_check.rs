@@ -340,6 +340,23 @@ impl Generator {
         proto.foreign_type_tag.as_deref()
     }
 
+    /// §7.3: a borrowed view is non-escapable, so `array<ref<T>>` /
+    /// `array<refmut<T>>` are ERROR. Until `type_to_parsed_type` became total
+    /// this was masked: the element type failed to round-trip and surfaced as
+    /// a misleading `TypeNotFound` from the first array-method call instead.
+    fn reject_borrowed_array_element(element: &Type, parsed: &ParsedType) -> SaResult<()> {
+        let kind = match element {
+            Type::Reference(_) => "ref<T>",
+            Type::RefMut(_) => "refmut<T>",
+            _ => return Ok(()),
+        };
+        let (line, col) = parsed_type_pos(parsed);
+        Err(SemanticError::Other(format!(
+            "Array element type cannot be a borrowed view '{}' - borrowed views are non-escapable and cannot be stored in an array at line {} column {}",
+            kind, line, col
+        )))
+    }
+
     pub(super) fn get_semantic_type(&mut self, parsed_type: &ParsedType) -> SaResult<Type> {
         match parsed_type {
             ParsedType::Identifier(identifier) => {
@@ -370,6 +387,7 @@ impl Generator {
             }
             ParsedType::Array(a) => {
                 let ty = self.get_semantic_type(a)?;
+                Self::reject_borrowed_array_element(&ty, a)?;
                 Ok(Type::Array(Box::new(ty)))
             }
             ParsedType::Nullable(n) => {
@@ -419,6 +437,7 @@ impl Generator {
                         )));
                     }
                     let inner_ty = self.get_semantic_type(&type_args[0])?;
+                    Self::reject_borrowed_array_element(&inner_ty, &type_args[0])?;
                     return Ok(Type::Array(Box::new(inner_ty)));
                 }
 
@@ -854,5 +873,23 @@ impl Generator {
                 )
             }
         }
+    }
+}
+
+/// Best-effort source position for a parsed type: only identifiers and generic
+/// bases carry one, so structural forms report the position of the first
+/// identifier they contain.
+fn parsed_type_pos(parsed: &ParsedType) -> (usize, usize) {
+    match parsed {
+        ParsedType::Identifier(ident) => (ident.line, ident.col),
+        ParsedType::Generic { base, .. } => (base.line, base.col),
+        ParsedType::Reference(inner)
+        | ParsedType::RefMut(inner)
+        | ParsedType::Array(inner)
+        | ParsedType::Nullable(inner) => parsed_type_pos(inner),
+        ParsedType::Function { param_types, .. } => {
+            param_types.first().map(parsed_type_pos).unwrap_or((0, 0))
+        }
+        ParsedType::Tuple(elements) => elements.first().map(parsed_type_pos).unwrap_or((0, 0)),
     }
 }
