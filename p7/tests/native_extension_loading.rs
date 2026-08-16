@@ -153,9 +153,11 @@ fn failed_shutdown_is_reported_once_and_retains_the_library() {
     let first = runtime.shutdown().expect_err("shutdown must fail");
     let second = runtime.shutdown().expect_err("shutdown remains failed");
 
-    assert!(first
-        .to_string()
-        .contains(library.to_string_lossy().as_ref()));
+    assert!(
+        first
+            .to_string()
+            .contains(library.to_string_lossy().as_ref())
+    );
     assert!(first.to_string().contains("remains loaded"));
     assert_eq!(first.to_string(), second.to_string());
     assert_eq!(

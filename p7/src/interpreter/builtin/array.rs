@@ -358,8 +358,16 @@ pub(crate) fn array_set_in_place(ctx: &mut Context) -> ContextResult<()> {
 
 /// Value-array `push`: pops `[array, elem]`, pushes the modified array.
 pub(crate) fn array_push_value(ctx: &mut Context) -> ContextResult<()> {
-    let elem = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
-    let array = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
+    let elem = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    let array = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
     match array {
         Data::Array(mut elements) => {
             std::rc::Rc::make_mut(&mut elements).push(elem);
@@ -374,7 +382,11 @@ pub(crate) fn array_push_value(ctx: &mut Context) -> ContextResult<()> {
 
 /// Value-array `clear`: pops `[array]`, pushes the modified (empty) array.
 pub(crate) fn array_clear_value(ctx: &mut Context) -> ContextResult<()> {
-    let array = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
+    let array = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
     match array {
         Data::Array(mut elements) => {
             std::rc::Rc::make_mut(&mut elements).clear();
@@ -389,9 +401,21 @@ pub(crate) fn array_clear_value(ctx: &mut Context) -> ContextResult<()> {
 
 /// Value-array `insert`: pops `[array, index, elem]`, pushes the modified array.
 pub(crate) fn array_insert_value(ctx: &mut Context) -> ContextResult<()> {
-    let elem = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
-    let index = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
-    let array = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
+    let elem = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    let index = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    let array = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
     match (array, index) {
         (Data::Array(mut elements), Data::Int(idx)) => {
             let vec = std::rc::Rc::make_mut(&mut elements);
@@ -409,7 +433,11 @@ pub(crate) fn array_insert_value(ctx: &mut Context) -> ContextResult<()> {
 
 /// Value-array `pop`: pops `[array]`, pushes `[popped ?T, modified array]`.
 pub(crate) fn array_pop_value(ctx: &mut Context) -> ContextResult<()> {
-    let array = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
+    let array = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
     match array {
         Data::Array(mut elements) => {
             let popped = std::rc::Rc::make_mut(&mut elements).pop();
@@ -429,8 +457,16 @@ pub(crate) fn array_pop_value(ctx: &mut Context) -> ContextResult<()> {
 
 /// Value-array `remove`: pops `[array, index]`, pushes `[removed ?T, modified array]`.
 pub(crate) fn array_remove_value(ctx: &mut Context) -> ContextResult<()> {
-    let index = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
-    let array = ctx.stack_frame_mut()?.stack.pop().ok_or(RuntimeError::StackUnderflow)?;
+    let index = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    let array = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
     match (array, index) {
         (Data::Array(mut elements), Data::Int(idx)) => {
             let vec = std::rc::Rc::make_mut(&mut elements);

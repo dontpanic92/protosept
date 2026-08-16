@@ -30,15 +30,13 @@ impl Generator {
             (Type::Reference(expected), Type::Reference(actual))
             | (Type::RefMut(expected), Type::RefMut(actual))
             | (Type::BoxType(expected), Type::BoxType(actual))
-            | (Type::Nullable(expected), Type::Nullable(actual)) => {
-                self.conformance_type_matches(
-                    expected,
-                    actual,
-                    declared_proto_id,
-                    concrete,
-                    accept_base_proto,
-                )
-            }
+            | (Type::Nullable(expected), Type::Nullable(actual)) => self.conformance_type_matches(
+                expected,
+                actual,
+                declared_proto_id,
+                concrete,
+                accept_base_proto,
+            ),
             _ => expected == actual,
         }
     }

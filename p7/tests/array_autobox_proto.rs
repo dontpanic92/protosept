@@ -53,9 +53,8 @@ fn autobox_mixed_with_explicit_box() {
 
 #[test]
 fn autobox_at_assignment_site() {
-    let src = format!(
-        "{PRELUDE}\nfn main() -> int {{ let p: box<Element> = Button(\"b\"); p.tag() }}"
-    );
+    let src =
+        format!("{PRELUDE}\nfn main() -> int {{ let p: box<Element> = Button(\"b\"); p.tag() }}");
     assert_eq!(run_ok(&src), Data::Int(2));
 }
 
