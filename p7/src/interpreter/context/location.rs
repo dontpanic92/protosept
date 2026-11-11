@@ -1,20 +1,53 @@
+use super::data::MapKey;
 use super::{Context, ContextResult, Data};
 use crate::errors::RuntimeError;
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FieldProjection {
-    pub index: u32,
-    pub field_count: u32,
+pub(crate) enum FieldProjection {
+    Field { index: u32, field_count: u32 },
+    Array(usize),
+    Map(MapKey),
+}
+
+#[derive(Debug)]
+pub(crate) struct ElementGuard {
+    owner: ManagedLocation,
+    snapshot: Data,
 }
 
 /// A location is resolved through its owner on every access, never through a
 /// cached struct index or an address into frame storage.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct ManagedLocation {
     pub(crate) runtime_id: u64,
     pub(crate) owner: u32,
     pub(crate) generation: u32,
     pub(crate) fields: Vec<FieldProjection>,
+    guards: Vec<Rc<RefCell<ElementGuard>>>,
+    pub(crate) retainable: bool,
+}
+
+impl PartialEq for ManagedLocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.runtime_id == other.runtime_id
+            && self.owner == other.owner
+            && self.generation == other.generation
+            && self.fields == other.fields
+    }
+}
+impl Eq for ManagedLocation {}
+impl Hash for ManagedLocation {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.runtime_id.hash(state);
+        self.owner.hash(state);
+        self.generation.hash(state);
+        self.fields.hash(state);
+    }
 }
 
 impl Context {
@@ -26,6 +59,8 @@ impl Context {
             owner,
             generation,
             fields: Vec::new(),
+            guards: Vec::new(),
+            retainable: true,
         }
     }
 
@@ -41,24 +76,62 @@ impl Context {
 
     pub(crate) fn read_location(&self, location: &ManagedLocation) -> ContextResult<&Data> {
         self.validate_location(location)?;
-        let mut value = self.box_heap.get(location.owner, location.generation)?;
-        for field in &location.fields {
-            let Data::StructRef(idx) = value else {
-                return Err(RuntimeError::Other(
-                    "Managed field projection requires a struct".into(),
-                ));
+        for token in &location.guards {
+            let guard = token.borrow();
+            let current = self.read_location(&guard.owner)?;
+            let valid = match (current, &guard.snapshot) {
+                (Data::Array(a), Data::Array(b)) => Rc::ptr_eq(a, b),
+                (Data::Map(a), Data::Map(b)) => Rc::ptr_eq(a, b),
+                _ => false,
             };
-            let structure = self.heap.get(*idx as usize).ok_or_else(|| {
-                RuntimeError::Other("Managed field projection has an invalid struct".into())
-            })?;
-            if structure.fields.len() != field.field_count as usize {
+            if !valid {
                 return Err(RuntimeError::Other(
-                    "Managed field projection has an incompatible layout".into(),
+                    "Scoped collection view was invalidated".into(),
                 ));
             }
-            value = structure.fields.get(field.index as usize).ok_or_else(|| {
-                RuntimeError::Other("Managed field projection is out of bounds".into())
-            })?;
+        }
+        let mut value = self.box_heap.get(location.owner, location.generation)?;
+        for field in &location.fields {
+            match field {
+                FieldProjection::Array(index) => {
+                    let Data::Array(elements) = value else {
+                        return Err(RuntimeError::Other(
+                            "Scoped projection requires an array".into(),
+                        ));
+                    };
+                    value = elements.get(*index).ok_or_else(|| {
+                        RuntimeError::Other("Scoped array index out of bounds".into())
+                    })?;
+                }
+                FieldProjection::Map(key) => {
+                    let Data::Map(entries) = value else {
+                        return Err(RuntimeError::Other(
+                            "Scoped projection requires a map".into(),
+                        ));
+                    };
+                    value = entries.get_key(key).ok_or_else(|| {
+                        RuntimeError::Other("Scoped map entry no longer exists".into())
+                    })?;
+                }
+                FieldProjection::Field { index, field_count } => {
+                    let Data::StructRef(idx) = value else {
+                        return Err(RuntimeError::Other(
+                            "Managed field projection requires a struct".into(),
+                        ));
+                    };
+                    let structure = self.heap.get(*idx as usize).ok_or_else(|| {
+                        RuntimeError::Other("Managed field projection has an invalid struct".into())
+                    })?;
+                    if structure.fields.len() != *field_count as usize {
+                        return Err(RuntimeError::Other(
+                            "Managed field projection has an incompatible layout".into(),
+                        ));
+                    }
+                    value = structure.fields.get(*index as usize).ok_or_else(|| {
+                        RuntimeError::Other("Managed field projection is out of bounds".into())
+                    })?;
+                }
+            }
         }
         Ok(value)
     }
@@ -81,7 +154,7 @@ impl Context {
                 "Managed field projection is out of bounds".into(),
             ));
         }
-        location.fields.push(FieldProjection {
+        location.fields.push(FieldProjection::Field {
             index,
             field_count: structure.fields.len() as u32,
         });
@@ -93,35 +166,235 @@ impl Context {
         location: &ManagedLocation,
         value: Data,
     ) -> ContextResult<()> {
+        self.write_location_impl(location, value, true)
+    }
+
+    fn write_location_impl(
+        &mut self,
+        location: &ManagedLocation,
+        value: Data,
+        check_guards: bool,
+    ) -> ContextResult<()> {
         self.validate_location(location)?;
+        self.read_location(location)?;
+        if check_guards {
+            self.check_location_write(location)?;
+        }
         if let Some((field, parents)) = location.fields.split_last() {
             let parent = ManagedLocation {
                 fields: parents.to_vec(),
                 ..location.clone()
             };
-            let Data::StructRef(idx) = self.read_location(&parent)? else {
-                return Err(RuntimeError::Other(
-                    "Managed field projection requires a struct".into(),
-                ));
-            };
-            let idx = *idx as usize;
-            let structure = self.heap.get_mut(idx).ok_or_else(|| {
-                RuntimeError::Other("Managed field projection has an invalid struct".into())
-            })?;
-            if structure.fields.len() != field.field_count as usize {
-                return Err(RuntimeError::Other(
-                    "Managed field projection has an incompatible layout".into(),
-                ));
+            match field {
+                FieldProjection::Array(index) => {
+                    let Data::Array(mut elements) = self.read_location(&parent)?.clone() else {
+                        return Err(RuntimeError::Other(
+                            "Scoped projection requires an array".into(),
+                        ));
+                    };
+                    *Rc::make_mut(&mut elements).get_mut(*index).ok_or_else(|| {
+                        RuntimeError::Other("Scoped array index out of bounds".into())
+                    })? = value;
+                    self.write_location_impl(&parent, Data::Array(elements), false)?;
+                    self.refresh_collection_guards(&parent)?;
+                }
+                FieldProjection::Map(key) => {
+                    let Data::Map(mut entries) = self.read_location(&parent)?.clone() else {
+                        return Err(RuntimeError::Other(
+                            "Scoped projection requires a map".into(),
+                        ));
+                    };
+                    *Rc::make_mut(&mut entries).get_key_mut(key).ok_or_else(|| {
+                        RuntimeError::Other("Scoped map entry no longer exists".into())
+                    })? = value;
+                    self.write_location_impl(&parent, Data::Map(entries), false)?;
+                    self.refresh_collection_guards(&parent)?;
+                }
+                FieldProjection::Field { index, field_count } => {
+                    let Data::StructRef(idx) = self.read_location(&parent)? else {
+                        return Err(RuntimeError::Other(
+                            "Managed field projection requires a struct".into(),
+                        ));
+                    };
+                    let idx = *idx as usize;
+                    let structure = self.heap.get_mut(idx).ok_or_else(|| {
+                        RuntimeError::Other("Managed field projection has an invalid struct".into())
+                    })?;
+                    if structure.fields.len() != *field_count as usize {
+                        return Err(RuntimeError::Other(
+                            "Managed field projection has an incompatible layout".into(),
+                        ));
+                    }
+                    let target = structure.fields.get_mut(*index as usize).ok_or_else(|| {
+                        RuntimeError::Other("Managed field projection is out of bounds".into())
+                    })?;
+                    *target = value;
+                }
             }
-            let target = structure
-                .fields
-                .get_mut(field.index as usize)
-                .ok_or_else(|| {
-                    RuntimeError::Other("Managed field projection is out of bounds".into())
-                })?;
-            *target = value;
         } else {
             *self.box_heap.get_mut(location.owner, location.generation)? = value;
+        }
+        Ok(())
+    }
+
+    fn location_contains(parent: &ManagedLocation, child: &ManagedLocation) -> bool {
+        parent.runtime_id == child.runtime_id
+            && parent.owner == child.owner
+            && parent.generation == child.generation
+            && child.fields.starts_with(&parent.fields)
+    }
+
+    pub(crate) fn check_location_write(&mut self, location: &ManagedLocation) -> ContextResult<()> {
+        self.collection_guards
+            .retain(|guard| guard.strong_count() != 0);
+        for guard in self
+            .collection_guards
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+        {
+            if Self::location_contains(location, &guard.borrow().owner) {
+                return Err(RuntimeError::Other(
+                    "Cannot replace or resize a collection while a scoped element view is live"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_collection_guards(&self, location: &ManagedLocation) -> ContextResult<()> {
+        let mut tokens: Vec<_> = self
+            .collection_guards
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        tokens.sort_by_key(|token| token.borrow().owner.fields.len());
+        for token in tokens {
+            let owner = token.borrow().owner.clone();
+            if Self::location_contains(&owner, location) {
+                token.borrow_mut().snapshot = self.read_location(&owner)?.clone();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project_element(
+        &mut self,
+        mut location: ManagedLocation,
+        index: Data,
+    ) -> ContextResult<ManagedLocation> {
+        self.collection_guards
+            .retain(|guard| guard.strong_count() != 0);
+        let snapshot = self.read_location(&location)?.clone();
+        let projection = match &snapshot {
+            Data::Array(elements) => match index {
+                Data::Int(index) if index >= 0 && (index as usize) < elements.len() => {
+                    FieldProjection::Array(index as usize)
+                }
+                _ => {
+                    return Err(RuntimeError::Other(
+                        "Scoped array index out of bounds".into(),
+                    ));
+                }
+            },
+            Data::Map(entries) => {
+                let key = MapKey::try_from_data(&index)?;
+                if entries.get_key(&key).is_none() {
+                    return Err(RuntimeError::Other(
+                        "Scoped map entry does not exist".into(),
+                    ));
+                }
+                FieldProjection::Map(key)
+            }
+            _ => {
+                return Err(RuntimeError::Other(
+                    "Scoped element projection requires a collection".into(),
+                ));
+            }
+        };
+        let token = Rc::new(RefCell::new(ElementGuard {
+            owner: location.clone(),
+            snapshot,
+        }));
+        self.collection_guards.push(Rc::downgrade(&token));
+        location.fields.push(projection);
+        location.guards.push(token);
+        location.retainable = false;
+        Ok(location)
+    }
+
+    pub(crate) fn mutate_location<R>(
+        &mut self,
+        value: Data,
+        operation: impl FnOnce(&mut Data) -> ContextResult<R>,
+    ) -> ContextResult<R> {
+        let location = self.location_from_data(value)?;
+        self.check_location_write(&location)?;
+        let mut contents = self.read_location(&location)?.clone();
+        let result = operation(&mut contents)?;
+        self.write_location(&location, contents)?;
+        Ok(result)
+    }
+
+    pub(crate) fn location_is_scoped(location: &ManagedLocation) -> bool {
+        !location.retainable || !location.guards.is_empty()
+    }
+
+    pub(crate) fn validate_reference_graph(
+        &self,
+        value: &Data,
+        allow_scoped: bool,
+    ) -> ContextResult<()> {
+        let mut pending = vec![value];
+        let mut cells = std::collections::HashSet::new();
+        let mut structures = std::collections::HashSet::new();
+        while let Some(value) = pending.pop() {
+            match value {
+                Data::ManagedReference { location, .. } => {
+                    let referent = self.read_location(location)?;
+                    if location.retainable && matches!(referent, Data::Foreign { owned: false, .. })
+                    {
+                        return Err(RuntimeError::Other(
+                            "Retained foreign references require an owned foreign lifetime".into(),
+                        ));
+                    }
+                    if !allow_scoped && Self::location_is_scoped(location) {
+                        return Err(RuntimeError::Other(
+                            "Native results cannot retain non-escapable scoped views".into(),
+                        ));
+                    }
+                    if cells.insert((location.owner, location.generation)) {
+                        pending.push(self.box_heap.get(location.owner, location.generation)?);
+                    }
+                }
+                Data::BoxRef { idx, generation }
+                | Data::ProtoBoxRef {
+                    box_idx: idx,
+                    generation,
+                    ..
+                } => {
+                    if cells.insert((*idx, *generation)) {
+                        pending.push(self.box_heap.get(*idx, *generation)?);
+                    }
+                }
+                Data::StructRef(index) | Data::ProtoRefRef { ref_idx: index, .. } => {
+                    if structures.insert(*index) {
+                        let structure = self.heap.get(*index as usize).ok_or_else(|| {
+                            RuntimeError::Other("Invalid native struct reference".into())
+                        })?;
+                        pending.extend(&structure.fields);
+                    }
+                }
+                Data::Some(value) => pending.push(value),
+                Data::Array(values) | Data::Tuple(values) => pending.extend(values.iter()),
+                Data::Map(values) => {
+                    for entry in values.entries() {
+                        pending.extend([entry.key(), entry.value()]);
+                    }
+                }
+                Data::Closure { captures, .. } => pending.extend(captures.iter()),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -177,6 +450,8 @@ impl Context {
                 owner: idx,
                 generation,
                 fields: Vec::new(),
+                guards: Vec::new(),
+                retainable: true,
             },
             _ => return Err(RuntimeError::Other("Expected a managed location".into())),
         };
@@ -228,6 +503,17 @@ mod tests {
         context.resume().unwrap();
         let result = context.stack[0].stack.pop().unwrap();
         (context, result)
+    }
+
+    #[test]
+    fn equality_keeps_existing_numeric_bytecode_promotion() {
+        let mut code = ByteCodeBuilder::new();
+        code.ldi(1);
+        code.ldf(1.0);
+        code.eq();
+        code.ret();
+        let (_, result) = execute(code, vec![Data::Int(0)]);
+        assert_eq!(result, Data::Int(1));
     }
 
     #[test]

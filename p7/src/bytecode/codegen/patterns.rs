@@ -4,6 +4,20 @@ use crate::errors::SemanticError;
 use crate::semantic::{PrimitiveType, Type, TypeDefinition};
 
 impl Generator {
+    fn bind_matched_variable(
+        &mut self,
+        borrowed: bool,
+        name: &Option<crate::ast::Identifier>,
+        ty: Type,
+    ) -> SaResult<()> {
+        if borrowed && name.is_some() && !ty.is_copy_treated(&self.symbol_table) {
+            return Err(SemanticError::Other(
+                "Cannot move non-Copy contents out of an addressed pattern source".into(),
+            ));
+        }
+        self.bind_pattern_variable(name, ty)
+    }
+
     /// Generate pattern matching code for a list of match arms.
     /// The scrutinee value should already be on the stack.
     pub(crate) fn generate_pattern_matching(
@@ -23,6 +37,16 @@ impl Generator {
         scrutinee_ty: Type,
         check_exhaustive: bool,
     ) -> SaResult<Type> {
+        let (borrowed, scrutinee_ty) = match scrutinee_ty {
+            Type::Reference(inner)
+            | Type::RefMut(inner)
+            | Type::BoxType(inner)
+            | Type::RetainedReference(inner) => {
+                self.builder.view_load();
+                (true, *inner)
+            }
+            other => (false, other),
+        };
         // Spec §9.6.4: match must be exhaustive.
         if check_exhaustive {
             self.check_match_exhaustive(arms, &scrutinee_ty)?;
@@ -89,7 +113,8 @@ impl Generator {
 
                             if arm.pattern.name.is_some() {
                                 self.builder.dup();
-                                self.bind_pattern_variable(
+                                self.bind_matched_variable(
+                                    borrowed,
                                     &arm.pattern.name,
                                     scrutinee_ty.clone(),
                                 )?;
@@ -110,7 +135,11 @@ impl Generator {
                                     )?;
                                     self.builder.dup();
                                     self.builder.ldfield(field_idx as u32);
-                                    self.bind_pattern_variable(&Some(id.clone()), field_ty)?;
+                                    self.bind_matched_variable(
+                                        borrowed,
+                                        &Some(id.clone()),
+                                        field_ty,
+                                    )?;
                                 }
                             }
 
@@ -182,7 +211,8 @@ impl Generator {
                             // Bind the named pattern variable (if any, e.g. `name: Result.Ok(n)`)
                             if arm.pattern.name.is_some() {
                                 self.builder.dup();
-                                self.bind_pattern_variable(
+                                self.bind_matched_variable(
+                                    borrowed,
                                     &arm.pattern.name,
                                     scrutinee_ty.clone(),
                                 )?;
@@ -196,7 +226,11 @@ impl Generator {
                                     self.builder.dup();
                                     self.builder.ldfield((field_idx + 1) as u32);
                                     let field_ty = field_types[field_idx].clone();
-                                    self.bind_pattern_variable(&Some(id.clone()), field_ty)?;
+                                    self.bind_matched_variable(
+                                        borrowed,
+                                        &Some(id.clone()),
+                                        field_ty,
+                                    )?;
                                 }
                             }
 
@@ -272,7 +306,11 @@ impl Generator {
                     // Bind the named pattern variable (if any)
                     if arm.pattern.name.is_some() {
                         self.builder.dup();
-                        self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
+                        self.bind_matched_variable(
+                            borrowed,
+                            &arm.pattern.name,
+                            scrutinee_ty.clone(),
+                        )?;
                     }
 
                     // Extract and bind each field
@@ -290,7 +328,7 @@ impl Generator {
                             )?;
                             self.builder.dup();
                             self.builder.ldfield(field_idx as u32);
-                            self.bind_pattern_variable(&Some(id.clone()), field_ty)?;
+                            self.bind_matched_variable(borrowed, &Some(id.clone()), field_ty)?;
                         }
                     }
 
@@ -333,7 +371,11 @@ impl Generator {
                     // Bind the named pattern variable (if any)
                     if arm.pattern.name.is_some() {
                         self.builder.dup();
-                        self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
+                        self.bind_matched_variable(
+                            borrowed,
+                            &arm.pattern.name,
+                            scrutinee_ty.clone(),
+                        )?;
                     }
 
                     let tuple_index_id = self.add_string_constant("tuple.index");
@@ -347,7 +389,7 @@ impl Generator {
                             self.builder.ldi(idx as i64);
                             self.builder.call_host_function(tuple_index_id);
                             let elem_ty = element_types[idx].clone();
-                            self.bind_pattern_variable(&Some(id.clone()), elem_ty)?;
+                            self.bind_matched_variable(borrowed, &Some(id.clone()), elem_ty)?;
                         }
                     }
 
@@ -368,7 +410,7 @@ impl Generator {
 
                 _ if pattern.is_wildcard() => {
                     // Wildcard pattern - matches everything (irrefutable)
-                    self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
+                    self.bind_matched_variable(borrowed, &arm.pattern.name, scrutinee_ty.clone())?;
 
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
                     self.validate_match_arm_type(
@@ -390,9 +432,13 @@ impl Generator {
                     // Irrefutable.
                     if arm.pattern.name.is_some() {
                         self.builder.dup();
-                        self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
+                        self.bind_matched_variable(
+                            borrowed,
+                            &arm.pattern.name,
+                            scrutinee_ty.clone(),
+                        )?;
                     }
-                    self.bind_pattern_variable(&Some(id.clone()), scrutinee_ty.clone())?;
+                    self.bind_matched_variable(borrowed, &Some(id.clone()), scrutinee_ty.clone())?;
 
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
                     self.validate_match_arm_type(
@@ -474,7 +520,11 @@ impl Generator {
                             self.builder.patch_jump_address(j, body_address);
                         }
 
-                        self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
+                        self.bind_matched_variable(
+                            borrowed,
+                            &arm.pattern.name,
+                            scrutinee_ty.clone(),
+                        )?;
 
                         let arm_ty = self.generate_expression(arm.expression.clone())?;
                         self.validate_match_arm_type(
@@ -525,7 +575,7 @@ impl Generator {
                     let no_match_jump_placeholder = self.builder.next_address();
                     self.builder.jif(0);
 
-                    self.bind_pattern_variable(&arm.pattern.name, scrutinee_ty.clone())?;
+                    self.bind_matched_variable(borrowed, &arm.pattern.name, scrutinee_ty.clone())?;
 
                     let arm_ty = self.generate_expression(arm.expression.clone())?;
                     self.validate_match_arm_type(
@@ -579,7 +629,10 @@ impl Generator {
         // `box<E>` (e.g. `match self` in a `ref self` method) is exhaustiveness-
         // checked against the underlying type `E`.
         let scrutinee_ty = match scrutinee_ty {
-            Type::Reference(inner) | Type::RefMut(inner) | Type::BoxType(inner) => inner.as_ref(),
+            Type::Reference(inner)
+            | Type::RefMut(inner)
+            | Type::BoxType(inner)
+            | Type::RetainedReference(inner) => inner.as_ref(),
             other => other,
         };
 

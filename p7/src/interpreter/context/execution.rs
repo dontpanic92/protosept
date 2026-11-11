@@ -242,6 +242,15 @@ impl Context {
         // `resume()`) returns after running only its own frame instead of
         // continuing to execute the outer caller's instructions.
         let base_depth = self.stack.len().saturating_sub(1);
+        let validation = self
+            .stack_frame()?
+            .params
+            .iter()
+            .try_for_each(|value| self.validate_reference_graph(value, true));
+        if let Err(error) = validation {
+            self.stack.truncate(base_depth);
+            return Err(error);
+        }
         let prev_stop = self.stop_depth;
         self.stop_depth = Some(base_depth);
 
@@ -249,6 +258,9 @@ impl Context {
         self.stop_depth = prev_stop;
         if let Err(error) = result {
             self.stack.truncate(base_depth);
+            if !self.collection_guards.is_empty() {
+                self.collect_garbage()?;
+            }
             return Err(error);
         }
 
@@ -301,6 +313,9 @@ impl Context {
 
         let mut params = captures.as_ref().clone();
         params.extend(args);
+        for value in &params {
+            self.validate_reference_graph(value, true)?;
+        }
         let target_pc =
             self.resolve_instruction_address(closure_module_idx, func_addr, "closure address")?;
         let frame = StackFrame {
@@ -322,6 +337,9 @@ impl Context {
         self.stop_depth = prev_stop;
         if let Err(error) = result {
             self.stack.truncate(base_depth);
+            if !self.collection_guards.is_empty() {
+                self.collect_garbage()?;
+            }
             return Err(error);
         }
 
@@ -354,6 +372,9 @@ impl Context {
 
         let mut params = captures.as_ref().clone();
         params.extend(args);
+        for value in &params {
+            self.validate_reference_graph(value, true)?;
+        }
         let target_pc =
             self.resolve_instruction_address(closure_module_idx, func_addr, "closure address")?;
         let frame = StackFrame {
@@ -375,6 +396,9 @@ impl Context {
         self.stop_depth = prev_stop;
         if let Err(error) = result {
             self.stack.truncate(base_depth);
+            if !self.collection_guards.is_empty() {
+                self.collect_garbage()?;
+            }
             return Err(error);
         }
         Ok(())
@@ -788,10 +812,14 @@ impl Context {
                     }
                 }
                 Instruction::Eq => {
-                    comparison_op!(self, ==);
+                    let (left, right) = self.stack_frame_mut()?.pop2()?;
+                    let equal = self.values_equal(&left, &right)?;
+                    self.stack_frame_mut()?.push(Data::Int(equal as i64));
                 }
                 Instruction::Neq => {
-                    comparison_op!(self, !=);
+                    let (left, right) = self.stack_frame_mut()?.pop2()?;
+                    let equal = self.values_equal(&left, &right)?;
+                    self.stack_frame_mut()?.push(Data::Int(!equal as i64));
                 }
                 Instruction::Lt => {
                     comparison_op!(self, <);
@@ -993,6 +1021,9 @@ impl Context {
                     {
                         frame.stack.push(value);
                     }
+                    if !self.collection_guards.is_empty() {
+                        self.collect_garbage()?;
+                    }
                 }
                 Instruction::Pop => {
                     self.stack_frame_mut()?.stack.pop();
@@ -1023,6 +1054,9 @@ impl Context {
                         // Push exception to caller's frame
                         if let Ok(frame) = self.stack_frame_mut() {
                             frame.stack.push(Data::Exception(exception_value));
+                        }
+                        if !self.collection_guards.is_empty() {
+                            self.collect_garbage()?;
                         }
                         // Don't return Ok(()), continue execution in caller
                     } else {
@@ -1100,6 +1134,83 @@ impl Context {
                     let value = self.read_location(&location)?.clone();
                     self.stack_frame_mut()?.stack.push(value);
                 }
+                Instruction::ScopedView => {
+                    let value = self
+                        .stack_frame_mut()?
+                        .stack
+                        .last_mut()
+                        .ok_or(RuntimeError::StackUnderflow)?;
+                    if let Data::ManagedReference { location, .. } = value {
+                        location.retainable = false;
+                    } else {
+                        return Err(RuntimeError::Other(
+                            "Scoped view requires a managed location".into(),
+                        ));
+                    }
+                }
+                Instruction::ProjectElement => {
+                    let (owner, index) = self.stack_frame_mut()?.pop2()?;
+                    let owner = self.location_from_data(owner)?;
+                    let location = self.project_element(owner, index)?;
+                    self.stack_frame_mut()?.push(Data::ManagedReference {
+                        location,
+                        dispatch: None,
+                    });
+                }
+                Instruction::ClearLocal(index) => {
+                    let frame = self.stack_frame_mut()?;
+                    frame.local_locations.remove(&index);
+                    if let Some(value) = frame.locals.get_mut(index as usize) {
+                        *value = Data::Null;
+                    }
+                    if !self.collection_guards.is_empty() {
+                        self.collect_garbage()?;
+                    }
+                }
+                Instruction::ViewLoad => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let value = match value {
+                        Data::ManagedReference { .. }
+                        | Data::BoxRef { .. }
+                        | Data::ProtoBoxRef { .. } => {
+                            let location = self.location_from_data(value)?;
+                            self.read_location(&location)?.clone()
+                        }
+                        other => other,
+                    };
+                    self.stack_frame_mut()?.stack.push(value);
+                }
+                Instruction::ViewLocation => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let (mut location, dispatch) = match value {
+                        Data::ManagedReference { location, dispatch } => (location, dispatch),
+                        value @ (Data::BoxRef { .. } | Data::ProtoBoxRef { .. }) => {
+                            let dispatch = match &value {
+                                Data::ProtoBoxRef {
+                                    concrete_type_id,
+                                    origin_module_idx,
+                                    ..
+                                } => Some((*concrete_type_id, *origin_module_idx)),
+                                _ => None,
+                            };
+                            (self.location_from_data(value)?, dispatch)
+                        }
+                        Data::ProtoRefRef {
+                            ref_idx,
+                            concrete_type_id,
+                            origin_module_idx,
+                            ..
+                        } => (
+                            self.allocate_location(Data::StructRef(ref_idx)),
+                            Some((concrete_type_id, origin_module_idx)),
+                        ),
+                        other => (self.allocate_location(other), None),
+                    };
+                    location.retainable = false;
+                    self.stack_frame_mut()?
+                        .stack
+                        .push(Data::ManagedReference { location, dispatch });
+                }
                 Instruction::LocationStore => {
                     let value = self.stack_frame_mut()?.pop()?;
                     let target = self.stack_frame_mut()?.pop()?;
@@ -1118,6 +1229,19 @@ impl Context {
                         _ => None,
                     };
                     let location = self.location_from_data(value)?;
+                    if !location.retainable {
+                        return Err(RuntimeError::Other(
+                            "Cannot upgrade a scoped view to a retained reference".into(),
+                        ));
+                    }
+                    if matches!(
+                        self.read_location(&location)?,
+                        Data::Foreign { owned: false, .. }
+                    ) {
+                        return Err(RuntimeError::Other(
+                            "Retained foreign references require an owned foreign lifetime".into(),
+                        ));
+                    }
                     self.stack_frame_mut()?
                         .stack
                         .push(Data::ManagedReference { location, dispatch });

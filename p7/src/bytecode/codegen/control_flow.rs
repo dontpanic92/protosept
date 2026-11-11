@@ -11,6 +11,7 @@ use super::Generator;
 
 #[derive(Clone)]
 pub(crate) struct LoopContext {
+    local_start: usize,
     pub(crate) break_patches: Vec<u32>, // Addresses of break jumps to patch
     /// Pending `continue` jumps. Every `continue;` emits a placeholder
     /// `jmp(0)` and records the patch address here. Each loop generator is
@@ -25,6 +26,7 @@ impl Generator {
         let loop_start = self.builder.next_address();
 
         self.loop_context_stack.push(LoopContext {
+            local_start: self.local_scope.as_ref().unwrap().locals.len(),
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
         });
@@ -48,6 +50,7 @@ impl Generator {
         let loop_start = self.builder.next_address();
 
         self.loop_context_stack.push(LoopContext {
+            local_start: self.local_scope.as_ref().unwrap().locals.len(),
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
         });
@@ -91,6 +94,7 @@ impl Generator {
             )));
         }
 
+        self.clear_loop_views();
         let break_jump_addr = self.builder.next_address();
         self.builder.jmp(0);
 
@@ -109,6 +113,7 @@ impl Generator {
             )));
         }
 
+        self.clear_loop_views();
         let patch_addr = self.builder.next_address();
         self.builder.jmp(0);
         self.loop_context_stack
@@ -128,6 +133,26 @@ impl Generator {
             std::mem::take(&mut self.loop_context_stack.last_mut().unwrap().continue_patches);
         for addr in patches {
             self.builder.patch_jump_address(addr, target);
+        }
+    }
+
+    fn clear_loop_views(&mut self) {
+        let start = self.loop_context_stack.last().unwrap().local_start;
+        let types: Vec<_> = self
+            .local_scope
+            .as_ref()
+            .unwrap()
+            .locals
+            .iter()
+            .enumerate()
+            .skip(start)
+            .map(|(index, variable)| (index as u32, variable.ty.clone()))
+            .collect();
+        for (index, ty) in types {
+            if self.type_contains_ref(&ty) {
+                self.builder
+                    .add_instruction(crate::bytecode::Instruction::ClearLocal(index));
+            }
         }
     }
 
@@ -193,7 +218,15 @@ impl Generator {
         let result = (|| -> SaResult<Type> {
             // Evaluate the iterable directly (bypass Statement::Let so no
             // move-tracking is recorded against the source variable).
-            let arr_ty = self.generate_expression(iterable)?;
+            let arr_ty = if matches!(self.infer_place_type(&iterable), Some(Type::Array(ref element)) if !element.is_copy_treated(&self.symbol_table))
+            {
+                let ty = self.generate_place_address(iterable, false, false)?;
+                self.builder
+                    .add_instruction(crate::bytecode::Instruction::ScopedView);
+                Type::Reference(Box::new(ty))
+            } else {
+                self.generate_expression(iterable)?
+            };
 
             // If the iterable evaluated to a raw `array<T>`, retag the hidden
             // local as `ref<array<T>>` so subsequent reads in the loop body
@@ -295,6 +328,7 @@ impl Generator {
 
         let loop_start = self.builder.next_address();
         self.loop_context_stack.push(LoopContext {
+            local_start: self.local_scope.as_ref().unwrap().locals.len(),
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
         });
@@ -509,6 +543,7 @@ impl Generator {
         // back to loop_start.
         let loop_start = self.builder.next_address();
         self.loop_context_stack.push(LoopContext {
+            local_start: self.local_scope.as_ref().unwrap().locals.len(),
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
         });
@@ -545,7 +580,10 @@ impl Generator {
 fn unwrap_array_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Array(inner) => Some((**inner).clone()),
-        Type::Reference(inner) | Type::RefMut(inner) | Type::BoxType(inner) => {
+        Type::Reference(inner)
+        | Type::RefMut(inner)
+        | Type::BoxType(inner)
+        | Type::RetainedReference(inner) => {
             if let Type::Array(elem) = inner.as_ref() {
                 Some((**elem).clone())
             } else {

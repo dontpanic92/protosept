@@ -18,7 +18,10 @@ impl Context {
         self.mark_reachable(&mut marked);
 
         // Sweep phase: free unmarked slots and run finalizers
-        self.sweep(&marked)
+        let result = self.sweep(&marked);
+        self.collection_guards
+            .retain(|guard| guard.strong_count() != 0);
+        result
     }
 
     /// Mark phase: traverse all roots and mark reachable boxes

@@ -531,7 +531,7 @@ These identifiers are recognized in the effect syntax `fn[effect1, effect2, ...]
 The implemented borrowed-view spellings are `ref<T>`, `refmut<T>`, `ref(expr)`,
 and `refmut(expr)`. Boxes use `box<T>` and `box(expr)`.
 
-**Managed-reference contract (accepted design; implementation pending):**
+**Managed references:**
 `&T` denotes a retainable shared mutable reference, and `&place` takes the address
 of an existing mutable place (§7.5). It is **not** sugar for `ref<T>` or
 `ref(place)`. Formatters MUST preserve this distinction and the `&` spelling.
@@ -544,8 +544,8 @@ reinterpreted by this design. Explicit word-form borrows and boxes remain
 supported. Prefix `^` is not introduced by the managed-reference change.
 
 Infix `&` and `^`, and compound assignments `&=` and `^=`, retain their bitwise
-meanings (§9.3). Prefix `&` is reserved until the location, lifetime, capability,
-and collection-safety guarantees in §7.5 are implemented together.
+meanings (§9.3). Adjacent retained-reference prefixes (`&&T`, `&&expr`) are
+accepted in prefix/type position; infix `&&` remains logical AND.
 
 ---
 
@@ -557,7 +557,7 @@ Types in v1:
 - Nullability: `?T`
 - Borrowed view: `ref<T>`, `refmut<T>`
 - Owned heap handle: `box<T>`
-- Retainable shared mutable reference: `&T` (accepted design; implementation pending, §7.5)
+- Retainable shared mutable reference: `&T` (§7.5)
 - Function types: `fn(T1, T2, ...) -> R`, `fn[effects](T1, T2, ...) -> R` (§3.8)
 - User-defined: `struct Name(...)`, `enum Name(...)`, `proto Name { ... }`
 - Compile-time generics: `T`, `array<T>`, `box<T>`, etc. (§20)
@@ -1533,11 +1533,10 @@ Operations (surface syntax v1):
   - `b.field`, `b.method(...)` act as if on the inner `T`.
   - Field assignment is allowed for boxed structs: `b.field = expr` updates the inner field in place (requires `b: box<S>`).
 
-### 7.5 Retainable shared mutable references (accepted design; implementation pending)
+### 7.5 Retainable shared mutable references
 
-This subsection specifies the target contract, not currently available compiler
-functionality. Public `&` syntax MUST remain unavailable until the guarantees
-below are enforced end to end.
+The compiler and runtime implement this contract using stable generational cells
+and owner-relative projections. This does not change the default Copy/move rules.
 
 **Identity and lifetime**
 
@@ -1613,6 +1612,15 @@ not a guard on only the old copy-on-write buffer. Guards release on normal
 return, throw, trap, and host failure. Read-only views are not immutable
 snapshots; noninvalidating alias writes need not be exclusive.
 
+The initial guard is deliberately conservative: whole-collection stores and
+mutating collection methods (including `set`) trap while an element view is
+live. Writes through an element view, including its fixed struct fields, are
+permitted and observed by other scoped aliases. Array indices and map entries
+must exist when the view is formed; missing entries trap. Guards are released
+at lexical block exit, `break`/`continue`, function exit, and error unwinding.
+Unreachable promoted view slots may be collected at those boundaries to release
+their guards without invalidating reachable aliases.
+
 **Interop**
 
 An unowned native pointer cannot become a safe retainable reference. This
@@ -1625,8 +1633,8 @@ their documented owned/nonowned distinction and finalization contract.
 
 A **mutable place** (see §0) is a syntactic expression that may appear on the
 left side of an assignment statement (§10.2). A place expression is not itself
-a storable value. `refmut(place)` forms a scoped mutable view; the pending
-`&place` feature forms a retainable reference only for the eligible places in
+a storable value. `refmut(place)` forms a scoped mutable view; `&place`
+forms a retainable reference only for the eligible places in
 §7.5.
 
 #### 7.6.1 Mutable place forms
@@ -2363,7 +2371,7 @@ All captures in v1 use **by-value** semantics. When a closure captures a binding
 
 - Values containing `ref<T>` or `refmut<T>` MUST NOT be captured (§7.3).
 - `box<T>` values may be captured. Because `box<T>` is structural-copyable and satisfies `Copy` (§6.3), capturing a `box<T>` copies the handle into the closure. Both the closure and the enclosing scope share the same heap cell — mutations through either handle are visible through the other.
-- Under the pending managed-reference contract (§7.5), capturing an `&T` copies
+- Under the managed-reference contract (§7.5), capturing an `&T` copies
   the reference and retains its owner; it does not copy the referent or permit
   capture of a nested borrowed view.
 
@@ -2659,7 +2667,7 @@ For `ref<T>` parameters:
 
 Mutation through an argument requires a write-capable parameter:
 `refmut<T>` for scoped access, `box<T>` for shared heap identity, or `&T` under
-the pending managed-reference contract (§7.5). A value parameter is the
+the managed-reference contract (§7.5). A value parameter is the
 callee's own slot, not an alias of the caller's slot.
 
 #### 11.3.1 Method-call auto-borrow sugar for `ref self` receivers
@@ -3661,7 +3669,7 @@ Runtime proto handles are:
 
 Static protos MUST NOT appear as `box<P>` or `ref<P>`.
 
-Under the pending managed-reference contract (§7.5), protocol transport must
+Under the managed-reference contract (§7.5), protocol transport must
 retain the original location owner and projection rather than snapshot a struct
 heap index. Packaging a receiver must not gain write or retention capability;
 borrowed protocol views remain recursively nonescaping. The contract does not

@@ -23,12 +23,16 @@ pub enum NativeType {
     Map,
     Closure,
     Foreign,
+    ManagedReference,
 }
 
 impl NativeType {
     pub fn accepts(&self, value: &Data) -> bool {
         match self {
             Self::Any => true,
+            Self::ManagedReference => {
+                matches!(value, Data::ManagedReference { location, .. } if !Context::location_is_scoped(location))
+            }
             Self::Int => matches!(value, Data::Int(_)),
             Self::I8 => {
                 matches!(value, Data::Int(v) if (i8::MIN as i64..=i8::MAX as i64).contains(v))
@@ -57,6 +61,7 @@ impl NativeType {
                     | Data::BoxRef { .. }
                     | Data::ProtoBoxRef { .. }
                     | Data::ProtoRefRef { .. }
+                    | Data::ManagedReference { .. }
             ),
         }
     }
@@ -108,6 +113,7 @@ pub(crate) fn stack_adapter(
             stack.split_off(stack.len() - signature.params.len())
         };
         for (index, (expected, actual)) in signature.params.iter().zip(&args).enumerate() {
+            context.validate_reference_graph(actual, true)?;
             if !expected.accepts(actual) {
                 return Err(RuntimeError::Other(format!(
                     "Native function '{}' argument {} expected {}, got {:?}",
@@ -124,6 +130,7 @@ pub(crate) fn stack_adapter(
                 name, value
             ))),
             (Some(expected), Some(value)) if expected.accepts(&value) => {
+                context.validate_reference_graph(&value, false)?;
                 context.stack_frame_mut()?.stack.push(value);
                 Ok(())
             }

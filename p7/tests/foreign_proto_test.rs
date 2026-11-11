@@ -424,7 +424,7 @@ fn host_hub_invoke(ctx: &mut Context) -> Result<(), p7::errors::RuntimeError> {
     }
     let _handle = ctx.pop_foreign("hub.Hub")?;
 
-    // Hub::get_other / borrow_other -> box<Other> / ref<Other>
+    // Both results have an owned foreign cell; retained syntax preserves it.
     ctx.push_foreign("other.Other", 1)
 }
 
@@ -525,7 +525,7 @@ pub proto Other {
 @foreign(dispatcher="hub.invoke", finalizer="hub.release", type_tag="hub.Hub")
 pub proto Hub {
     fn get_other(self: ref<Hub>) -> box<Other>;
-    fn borrow_other(self: ref<Hub>) -> ref<Other>;
+    fn get_shared(self: ref<Hub>) -> &Other;
 }
 
 @intrinsic(name="hub.make")
@@ -539,7 +539,7 @@ pub fn run() -> int {
 
 pub fn run_ref() -> int {
     let h: box<Hub> = make_hub();
-    let o: ref<Other> = h.borrow_other();
+    let o: &Other = h.get_shared();
     o.value()
 }
 "#;
@@ -581,7 +581,7 @@ fn foreign_proto_method_returning_box_proto_encodes_foreign_return_ty() {
 }
 
 #[test]
-fn foreign_proto_method_returning_ref_proto_encodes_foreign_return_ty() {
+fn foreign_proto_method_returning_retained_proto_encodes_foreign_return_ty() {
     *HUB_RT.lock().unwrap() = None;
     let mut ctx = build_handle_return_ctx();
     ctx.push_function("run_ref", Vec::new());
@@ -593,7 +593,7 @@ fn foreign_proto_method_returning_ref_proto_encodes_foreign_return_ty() {
     let captured = HUB_RT.lock().unwrap().clone().expect("invoke captured rt");
     assert_eq!(
         captured.0, 4,
-        "ref<Other> return must encode as HostReturnTy::Foreign (tag 4), got tag {}",
+        "&Other return must encode as HostReturnTy::Foreign (tag 4), got tag {}",
         captured.0
     );
     assert_eq!(captured.1, "other.Other");

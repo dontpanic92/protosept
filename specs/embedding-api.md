@@ -74,12 +74,15 @@ A root:
 Root release is flushed before and after script calls and before mutable
 context access.
 
-The accepted managed-reference design (`&T`, language spec §7.5) is not yet a
-public embedding capability. Its eventual implementation must trace location
-owners and field projections through roots, native arguments, callbacks, and
-protocol receivers. An unowned native pointer is not a safe retainable
-reference, and values from another runtime must not be accepted as local
-managed references. Existing foreign-box ownership/finalization is unchanged.
+Managed references (`&T`, language spec §7.5) trace location owners and
+projections through roots, native arguments, callbacks, and protocol receivers.
+`NativeType::ManagedReference` accepts retainable runtime-owned locations.
+Typed native arguments/results validate runtime identity and recursively
+traverse their backing graph; native results cannot launder scoped views into
+retained values, including through `Any` or aggregates. Unowned native pointers
+cannot become safe retainable references. Existing foreign-box ownership and
+finalization are unchanged. The legacy raw stack/heap API remains a trusted,
+unchecked interface; prefer typed native registrations.
 
 GC follows only reachable struct graphs, including borrowed protocol receivers;
 historical struct allocations are not roots. Struct storage itself is currently
@@ -88,12 +91,19 @@ cells alive, and traversal is cycle-safe across struct and box edges.
 
 The internal location foundation uses stable generational managed-cell handles
 and owner-relative fixed-field projections. Its bytecode opcodes are appended
-at 57-66, including aggregate value-copy support; previous opcode encodings and
+at 57-71, including aggregate value-copy support, scoped projections and local
+cleanup; previous opcode encodings and
 serialized semantic-type discriminants are unchanged. Existing modules remain
 readable by the updated runtime; recompile them to emit value-copy instructions.
-An older runtime cannot execute the new instructions. No native C ABI value kind
-or ABI version is added: source-level retained references and native reference
-transport are not yet enabled.
+An older runtime cannot execute the new instructions. Recompile modules to gain
+owner-backed borrows and scoped collection guards; old bytecode retains its
+original lowering. No native C ABI layout or version changes: retained values
+travel as existing opaque invocation handles (`Other`, or `Foreign` for packaged
+protocol receivers). Foreign-handle extraction validates the current owner.
+Foreign protocol methods returning references must declare `&P`, not `ref<P>`;
+scoped views cannot be returned. Their existing `Foreign` return descriptor
+requires an owned foreign cell (or an already-managed retained reference), which
+is normalized without changing identity. A bare unowned pointer is rejected.
 
 ## Callbacks
 

@@ -80,23 +80,18 @@ impl Generator {
         ty: Type,
         operator: &Token,
     ) -> SaResult<Type> {
-        // `*r` where `r: ref<T>` yields a `T`. No runtime op yet.
-        // `*b` where `b: box<T>` yields a `T` (only for primitive T).
-        if let Type::Reference(inner) | Type::RefMut(inner) = ty {
-            Ok(*inner)
-        } else if let Type::BoxType(inner) = ty {
-            match &*inner {
-                Type::Primitive(_) => {
-                    self.builder.box_deref();
-                    Ok(*inner)
-                }
-                _ => Err(SemanticError::Other(format!(
-                    "Cannot dereference box<{}> - only primitive types are supported at line {} column {}",
-                    inner.to_string(),
-                    operator.line,
-                    operator.col
-                ))),
+        if let Type::Reference(inner)
+        | Type::RefMut(inner)
+        | Type::RetainedReference(inner)
+        | Type::BoxType(inner) = ty
+        {
+            if !inner.is_copy_treated(&self.symbol_table) {
+                return Err(SemanticError::Other(
+                    "Cannot move non-Copy contents out of reference storage".into(),
+                ));
             }
+            self.builder.view_load();
+            Ok(*inner)
         } else {
             Err(self.type_mismatch_error(
                 ty.to_string(),
@@ -111,18 +106,16 @@ impl Generator {
         &mut self,
         expr: Expression,
     ) -> SaResult<Type> {
-        // Special case: ref(*b) where b is a box
-        if let Expression::Unary { operator, right } = &expr
-            && operator.token_type == TokenType::Multiply
-        {
-            let inner_ty = self.generate_expression((**right).clone())?;
-            if let Type::BoxType(boxed_inner) = inner_ty {
-                return Ok(Type::Reference(boxed_inner));
-            }
-        }
-
-        // Check for ref(module_var) where module_var is a let mut module-level binding (§1.3.4)
+        let module_borrow = if let Expression::Identifier(id) = &expr {
+            !self.local_scope.as_ref().is_some_and(|scope| {
+                scope.find_variable(&id.name).is_some() || scope.find_param(&id.name).is_some()
+            }) && self.find_module_variable(&id.name).is_some()
+        } else {
+            false
+        };
+        // Mutable module bindings remain unaddressable.
         if let Expression::Identifier(ref id) = expr
+            && module_borrow
             && let Some(mod_var) = self.find_module_variable(&id.name)
             && mod_var.is_mutable
         {
@@ -132,12 +125,20 @@ impl Generator {
             )));
         }
 
-        let ty = self.generate_expression(expr)?;
+        let ty = if module_borrow {
+            let ty = self.generate_expression(expr)?;
+            self.builder.location_alloc();
+            ty
+        } else {
+            self.generate_place_address(expr, false, false)?
+        };
 
         if ty.is_ref() {
             return Err(SemanticError::Other("Cannot take ref of ref".to_string()));
         }
 
+        self.builder
+            .add_instruction(crate::bytecode::Instruction::ScopedView);
         Ok(Type::Reference(Box::new(ty)))
     }
 
@@ -147,19 +148,6 @@ impl Generator {
         &mut self,
         expr: Expression,
     ) -> SaResult<Type> {
-        // Special case: refmut(*b) where b is a box
-        if let Expression::Unary { operator, right } = &expr
-            && operator.token_type == TokenType::Multiply
-        {
-            let inner_ty = self.generate_expression((**right).clone())?;
-            if let Type::BoxType(boxed_inner) = inner_ty {
-                return Ok(Type::RefMut(boxed_inner));
-            }
-            return Err(SemanticError::Other(
-                "refmut(*x) requires x to be a box<T>".to_string(),
-            ));
-        }
-
         if let Expression::Identifier(ref id) = expr
             && let Some(mod_var) = self.find_module_variable(&id.name)
             && mod_var.is_mutable
@@ -177,7 +165,7 @@ impl Generator {
             )));
         }
 
-        let ty = self.generate_expression(expr)?;
+        let ty = self.generate_place_address(expr, true, false)?;
 
         if ty.is_ref() {
             return Err(SemanticError::Other(
@@ -185,6 +173,8 @@ impl Generator {
             ));
         }
 
+        self.builder
+            .add_instruction(crate::bytecode::Instruction::ScopedView);
         Ok(Type::RefMut(Box::new(ty)))
     }
 
@@ -236,9 +226,10 @@ impl Generator {
             Expression::Unary { operator, right } if operator.token_type == TokenType::Multiply => {
                 let rty = self.infer_place_type(right)?;
                 match rty {
-                    Type::BoxType(inner) | Type::Reference(inner) | Type::RefMut(inner) => {
-                        Some(*inner)
-                    }
+                    Type::BoxType(inner)
+                    | Type::Reference(inner)
+                    | Type::RefMut(inner)
+                    | Type::RetainedReference(inner) => Some(*inner),
                     _ => None,
                 }
             }
@@ -260,7 +251,7 @@ impl Generator {
                         // binding mutability; a `ref` binding is not; a value binding is
                         // mutable iff declared `let mut`.
                         return match ty {
-                            Type::BoxType(_) | Type::RefMut(_) => true,
+                            Type::BoxType(_) | Type::RefMut(_) | Type::RetainedReference(_) => true,
                             Type::Reference(_) => false,
                             _ => scope.is_variable_mutable(var_id),
                         };
@@ -270,7 +261,7 @@ impl Generator {
                         // mutation through them.
                         return matches!(
                             scope.get_param_type(param_id),
-                            Type::BoxType(_) | Type::RefMut(_)
+                            Type::BoxType(_) | Type::RefMut(_) | Type::RetainedReference(_)
                         );
                     }
                 }
@@ -278,19 +269,25 @@ impl Generator {
                 false
             }
             Expression::FieldAccess { object, .. } => match self.infer_place_type(object) {
-                Some(Type::BoxType(_)) | Some(Type::RefMut(_)) => true,
+                Some(Type::BoxType(_))
+                | Some(Type::RefMut(_))
+                | Some(Type::RetainedReference(_)) => true,
                 Some(Type::Reference(_)) => false,
                 _ => self.is_mutable_place(object),
             },
             Expression::ArrayIndex { array, .. } => match self.infer_place_type(array) {
-                Some(Type::BoxType(_)) | Some(Type::RefMut(_)) => true,
+                Some(Type::BoxType(_))
+                | Some(Type::RefMut(_))
+                | Some(Type::RetainedReference(_)) => true,
                 Some(Type::Reference(_)) => false,
                 _ => self.is_mutable_place(array),
             },
             Expression::Unary { operator, right } if operator.token_type == TokenType::Multiply => {
                 matches!(
                     self.infer_place_type(right),
-                    Some(Type::BoxType(_)) | Some(Type::RefMut(_))
+                    Some(Type::BoxType(_))
+                        | Some(Type::RefMut(_))
+                        | Some(Type::RetainedReference(_))
                 )
             }
             _ => false,
@@ -380,8 +377,23 @@ impl Generator {
         operator: &Token,
     ) -> SaResult<Type> {
         match lhs {
+            Expression::Unary {
+                operator: deref,
+                right,
+            } if deref.token_type == TokenType::Multiply => self.generate_place_assignment(
+                Expression::Unary {
+                    operator: deref,
+                    right,
+                },
+                rhs,
+            ),
             Expression::Identifier(identifier) => {
                 self.generate_assignment_to_identifier(identifier, rhs)
+            }
+            Expression::FieldAccess { object, field }
+                if self.supports_fixed_place(&object) && self.is_mutable_place(&object) =>
+            {
+                self.generate_place_assignment(Expression::FieldAccess { object, field }, rhs)
             }
             Expression::FieldAccess { object, field } => {
                 self.generate_assignment_to_field(*object, field, rhs, operator)
@@ -417,8 +429,38 @@ impl Generator {
         };
 
         match lhs {
+            Expression::Unary {
+                operator: deref,
+                right,
+            } if deref.token_type == TokenType::Multiply => {
+                let ty = self.generate_temporary_place_address(
+                    Expression::Unary {
+                        operator: deref,
+                        right,
+                    },
+                    true,
+                )?;
+                self.builder.dup();
+                self.builder.location_load();
+                self.generate_compound_rhs_and_op(&ty, rhs, &bin_op, op, "dereferenced place")?;
+                self.builder.location_store();
+                Ok(Type::Primitive(PrimitiveType::Unit))
+            }
             Expression::Identifier(identifier) => {
                 self.generate_compound_assign_to_identifier(identifier, rhs, &bin_op, op)
+            }
+            Expression::FieldAccess { object, field }
+                if self.supports_fixed_place(&object) && self.is_mutable_place(&object) =>
+            {
+                let ty = self.generate_temporary_place_address(
+                    Expression::FieldAccess { object, field },
+                    true,
+                )?;
+                self.builder.dup();
+                self.builder.location_load();
+                self.generate_compound_rhs_and_op(&ty, rhs, &bin_op, op, "field place")?;
+                self.builder.location_store();
+                Ok(Type::Primitive(PrimitiveType::Unit))
             }
             Expression::FieldAccess { object, field } => {
                 self.generate_compound_assign_to_field(*object, field, rhs, &bin_op, op)
@@ -576,7 +618,7 @@ impl Generator {
         let object_ty = self.generate_expression(object.clone())?;
 
         let writable = match &object_ty {
-            Type::BoxType(_) | Type::RefMut(_) => true,
+            Type::BoxType(_) | Type::RefMut(_) | Type::RetainedReference(_) => true,
             Type::Reference(_) => false,
             _ => self.is_mutable_place(&object),
         };
@@ -666,16 +708,18 @@ impl Generator {
         }
 
         let (element_type, target) = match &array_ty {
-            Type::BoxType(inner) => match inner.as_ref() {
-                Type::Array(elem_type) => (elem_type.as_ref().clone(), IndexTarget::Boxed),
-                other => {
-                    return Err(SemanticError::TypeMismatch {
-                        lhs: "box<array<T>>".to_string(),
-                        rhs: self.type_to_string(other),
-                        pos: self.make_pos(line, col),
-                    });
+            Type::BoxType(inner) | Type::RetainedReference(inner) | Type::RefMut(inner) => {
+                match inner.as_ref() {
+                    Type::Array(elem_type) => (elem_type.as_ref().clone(), IndexTarget::Boxed),
+                    other => {
+                        return Err(SemanticError::TypeMismatch {
+                            lhs: "box<array<T>>".to_string(),
+                            rhs: self.type_to_string(other),
+                            pos: self.make_pos(line, col),
+                        });
+                    }
                 }
-            },
+            }
             Type::Array(elem_type) => {
                 if !self.is_mutable_place(&array) {
                     return Err(SemanticError::Other(format!(
@@ -918,7 +962,7 @@ impl Generator {
         // value struct rooted at a `let mut` binding. `ref<T>` and immutable `let`
         // roots are read-only.
         let writable = match &object_ty {
-            Type::BoxType(_) | Type::RefMut(_) => true,
+            Type::BoxType(_) | Type::RefMut(_) | Type::RetainedReference(_) => true,
             Type::Reference(_) => false,
             _ => self.is_mutable_place(&object),
         };
@@ -1006,16 +1050,18 @@ impl Generator {
         }
 
         let (element_type, target) = match &array_ty {
-            Type::BoxType(inner) => match inner.as_ref() {
-                Type::Array(elem_type) => (elem_type.as_ref().clone(), IndexTarget::Boxed),
-                other => {
-                    return Err(SemanticError::TypeMismatch {
-                        lhs: "box<array<T>>".to_string(),
-                        rhs: self.type_to_string(other),
-                        pos: self.make_pos(line, col),
-                    });
+            Type::BoxType(inner) | Type::RetainedReference(inner) | Type::RefMut(inner) => {
+                match inner.as_ref() {
+                    Type::Array(elem_type) => (elem_type.as_ref().clone(), IndexTarget::Boxed),
+                    other => {
+                        return Err(SemanticError::TypeMismatch {
+                            lhs: "box<array<T>>".to_string(),
+                            rhs: self.type_to_string(other),
+                            pos: self.make_pos(line, col),
+                        });
+                    }
                 }
-            },
+            }
             Type::Array(elem_type) => {
                 // Value array: element assignment is allowed when the base is a
                 // mutable place. Store-back currently supports a bare `let mut`
@@ -1155,6 +1201,17 @@ impl Generator {
             operator.token_type,
             TokenType::Equals | TokenType::NotEquals
         );
+        if is_equality && (lhs_ty.is_ref() || rhs_ty.is_ref()) {
+            if !lhs_ty.is_ref() || !rhs_ty.is_ref() {
+                return Err(SemanticError::Other(
+                    "Compare borrowed referents explicitly when mixing view and retained capabilities".into(),
+                ));
+            }
+            self.builder.view_load();
+            self.builder.swap();
+            self.builder.view_load();
+            self.builder.swap();
+        }
 
         let is_bitwise = matches!(
             operator.token_type,
@@ -1467,6 +1524,7 @@ impl Generator {
         let object_ty = match object_ty {
             Type::Reference(inner) => *inner,
             Type::RefMut(inner) => *inner,
+            Type::RetainedReference(inner) => *inner,
             Type::BoxType(inner) => *inner,
             other => other,
         };
@@ -1676,7 +1734,11 @@ impl Generator {
         scrutinee: Expression,
         arms: Vec<crate::ast::MatchArm>,
     ) -> SaResult<Type> {
-        let scrutinee_ty = self.generate_expression(scrutinee)?;
+        let source = scrutinee.clone();
+        let mut scrutinee_ty = self.generate_expression(scrutinee)?;
+        if self.check_exposed_move(&source, &scrutinee_ty).is_err() {
+            scrutinee_ty = Type::Reference(Box::new(scrutinee_ty));
+        }
         self.generate_pattern_matching(&arms, scrutinee_ty)
     }
 
@@ -1716,8 +1778,18 @@ impl Generator {
         }
 
         let expr_ty = self.generate_expression(expression)?;
+        if self.emit_capability_conversion(&expr_ty, &target_ty) || expr_ty == target_ty {
+            return Ok(target_ty);
+        }
 
         match (&expr_ty, &target_ty) {
+            (Type::RetainedReference(inner), Type::RetainedReference(target)) => {
+                self.generate_wrapper_cast(inner, target, false, &target_ty, line, col)
+            }
+            (Type::RefMut(inner), Type::RefMut(target))
+            | (Type::RefMut(inner), Type::Reference(target)) => {
+                self.generate_wrapper_cast(inner, target, false, &target_ty, line, col)
+            }
             (Type::BoxType(inner_ty), Type::BoxType(target_inner_ty)) => {
                 self.generate_wrapper_cast(inner_ty, target_inner_ty, true, &target_ty, line, col)
             }
@@ -1778,12 +1850,28 @@ impl Generator {
         let wrapper_name = if is_box { "box" } else { "ref" };
 
         match (inner_ty, target_inner_ty) {
+            (Type::Struct(type_id) | Type::Enum(type_id), Type::ProtoGeneric { base, args }) => {
+                self.check_struct_conformance(*type_id, &[*base], &[args.clone()], line, col)?;
+                if is_box {
+                    self.builder
+                        .add_instruction(crate::bytecode::Instruction::BoxToProto(*type_id, *base));
+                } else {
+                    self.builder
+                        .add_instruction(crate::bytecode::Instruction::RefToProto(*type_id, *base));
+                }
+                Ok(target_ty.clone())
+            }
             (Type::Struct(struct_id), Type::Proto(proto_id)) => {
                 self.generate_wrapper_to_proto_cast(*struct_id, *proto_id, is_box, line, col)?;
                 Ok(target_ty.clone())
             }
             (Type::Enum(enum_id), Type::Proto(proto_id)) => {
                 self.generate_wrapper_to_proto_cast(*enum_id, *proto_id, is_box, line, col)?;
+                Ok(target_ty.clone())
+            }
+            (Type::Proto(actual), Type::Proto(expected))
+                if self.proto_is_subtype(*actual, *expected) =>
+            {
                 Ok(target_ty.clone())
             }
             _ => Err(SemanticError::TypeMismatch {

@@ -433,6 +433,8 @@ pub enum Type {
     Tuple(Vec<Type>),
     /// Map type: HashMap<K, V>
     Map(Box<Type>, Box<Type>),
+    /// Retainable shared mutable location. Appended for serialized type compatibility.
+    RetainedReference(Box<Type>),
 }
 
 impl Type {
@@ -440,10 +442,12 @@ impl Type {
         matches!(self, Type::Struct(_))
     }
 
-    /// Referent type of a borrowed view (`ref<T>` or `refmut<T>`), if any.
+    /// Referent type of a borrowed or retained reference, if any.
     pub fn referent(&self) -> Option<&Type> {
         match self {
-            Type::Reference(inner) | Type::RefMut(inner) => Some(inner),
+            Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
+                Some(inner)
+            }
             _ => None,
         }
     }
@@ -469,7 +473,11 @@ impl Type {
             // All primitives are copy-treated by default
             Type::Primitive(_) => true,
             // ref<T>, refmut<T>, box<T> and handle<T> are copy-treated (handle/view copy)
-            Type::Reference(_) | Type::RefMut(_) | Type::BoxType(_) | Type::HandleType(_) => true,
+            Type::Reference(_)
+            | Type::RefMut(_)
+            | Type::RetainedReference(_)
+            | Type::BoxType(_)
+            | Type::HandleType(_) => true,
             // ?T is copy-treated iff T is copy-treated
             Type::Nullable(inner) => inner.is_copy_treated(symbol_table),
             // User-defined structs: check for Copy proto conformance
@@ -532,6 +540,7 @@ impl Clone for Type {
             Type::Primitive(primitive_type) => Type::Primitive(*primitive_type),
             Type::Reference(r) => Type::Reference(r.clone()),
             Type::RefMut(r) => Type::RefMut(r.clone()),
+            Type::RetainedReference(r) => Type::RetainedReference(r.clone()),
             Type::Array(a) => Type::Array(a.clone()),
             Type::BoxType(b) => Type::BoxType(b.clone()),
             Type::HandleType(h) => Type::HandleType(h.clone()),
@@ -562,6 +571,7 @@ impl PartialEq for Type {
             (Type::Primitive(a), Type::Primitive(b)) => a == b,
             (Type::Reference(a), Type::Reference(b)) => *a == *b,
             (Type::RefMut(a), Type::RefMut(b)) => *a == *b,
+            (Type::RetainedReference(a), Type::RetainedReference(b)) => a == b,
             (Type::Array(a), Type::Array(b)) => *a == *b,
             (Type::BoxType(a), Type::BoxType(b)) => *a == *b,
             (Type::HandleType(a), Type::HandleType(b)) => *a == *b,
@@ -599,6 +609,7 @@ impl std::hash::Hash for Type {
             Type::Primitive(p) => p.hash(state),
             Type::Reference(r) => r.hash(state),
             Type::RefMut(r) => r.hash(state),
+            Type::RetainedReference(r) => r.hash(state),
             Type::Array(a) => a.hash(state),
             Type::BoxType(b) => b.hash(state),
             Type::HandleType(h) => h.hash(state),
@@ -649,6 +660,7 @@ impl ToString for Type {
             },
             Type::Reference(r) => format!("ref<{}>", r.to_string()),
             Type::RefMut(r) => format!("refmut<{}>", r.to_string()),
+            Type::RetainedReference(r) => format!("&{}", r.to_string()),
             Type::Array(a) => format!("[{}]", a.to_string()),
             Type::BoxType(b) => format!("box<{}>", b.to_string()),
             Type::HandleType(h) => format!("handle<{}>", h.to_string()),
@@ -1070,6 +1082,7 @@ pub struct LocalSymbolScope {
     pub scopes: Vec<LexicalScope>,
     pub locals: Vec<Variable>,
     pub params: Vec<Variable>,
+    pub(crate) exposed: std::collections::HashSet<(u32, bool)>,
 }
 
 impl LocalSymbolScope {
@@ -1078,6 +1091,7 @@ impl LocalSymbolScope {
             scopes: Vec::new(),
             locals: Vec::new(),
             params,
+            exposed: std::collections::HashSet::new(),
         }
     }
 
@@ -1152,5 +1166,12 @@ impl LocalSymbolScope {
         } else {
             panic!("No scope to pop");
         }
+    }
+
+    pub(crate) fn current_scope_variables(&self) -> Vec<u32> {
+        self.scopes
+            .last()
+            .map(|scope| scope.var_ids.clone())
+            .unwrap_or_default()
     }
 }

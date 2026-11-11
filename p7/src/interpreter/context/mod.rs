@@ -19,7 +19,7 @@ mod modules;
 
 pub use box_heap::BoxHeap;
 pub use data::*;
-pub use location::{FieldProjection, ManagedLocation};
+pub use location::ManagedLocation;
 
 /// Registration metadata for an `@foreign` proto. Created via
 /// [`Context::register_foreign_type`] before any module that uses the proto
@@ -102,6 +102,7 @@ pub struct Context {
     external_roots: Vec<Option<Data>>,
     // Arguments and callback results held in Rust locals during host calls.
     host_invocation_roots: Vec<Vec<usize>>,
+    collection_guards: Vec<std::rc::Weak<std::cell::RefCell<location::ElementGuard>>>,
     // Native extensions use monotonic tokens so a released callback can
     // never alias a later callback that reuses an external-root slot.
     native_callback_roots: HashMap<u64, usize>,
@@ -161,6 +162,7 @@ impl Context {
             foreign_tag_bases: HashMap::new(),
             foreign_handles: HashMap::new(),
             external_roots: Vec::new(),
+            collection_guards: Vec::new(),
             host_invocation_roots: Vec::new(),
             native_callback_roots: HashMap::new(),
             next_native_callback_token: 1,
@@ -697,29 +699,33 @@ impl Context {
         // (a ref-typed view onto the same), or a raw BoxRef (untyped
         // box). All three carry a stable `(idx, generation)` pair we use to
         // dereference into the box heap below.
-        let (box_idx, generation, _ctid) = match value {
-            Data::ProtoBoxRef {
-                box_idx,
-                generation,
-                concrete_type_id,
-                ..
-            } => (*box_idx, *generation, *concrete_type_id),
-            Data::ProtoRefRef {
-                ref_idx,
-                generation,
-                concrete_type_id,
-                ..
-            } => (*ref_idx, *generation, *concrete_type_id),
-            Data::BoxRef { idx, generation } => (*idx, *generation, 0),
-            other => {
-                return Err(RuntimeError::Other(format!(
-                    "foreign_handle: expected a foreign-bearing reference, got {:?}",
-                    other
-                )));
-            }
-        };
+        let payload = if let Data::ManagedReference { location, .. } = value {
+            self.read_location(location)?
+        } else {
+            let (box_idx, generation, _ctid) = match value {
+                Data::ProtoBoxRef {
+                    box_idx,
+                    generation,
+                    concrete_type_id,
+                    ..
+                } => (*box_idx, *generation, *concrete_type_id),
+                Data::ProtoRefRef {
+                    ref_idx,
+                    generation,
+                    concrete_type_id,
+                    ..
+                } => (*ref_idx, *generation, *concrete_type_id),
+                Data::BoxRef { idx, generation } => (*idx, *generation, 0),
+                other => {
+                    return Err(RuntimeError::Other(format!(
+                        "foreign_handle: expected a foreign-bearing reference, got {:?}",
+                        other
+                    )));
+                }
+            };
 
-        let payload = self.box_heap.get(box_idx, generation)?;
+            self.box_heap.get(box_idx, generation)?
+        };
 
         match payload {
             Data::Foreign {

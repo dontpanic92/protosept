@@ -29,6 +29,7 @@ impl Generator {
             }
             (Type::Reference(expected), Type::Reference(actual))
             | (Type::RefMut(expected), Type::RefMut(actual))
+            | (Type::RetainedReference(expected), Type::RetainedReference(actual))
             | (Type::BoxType(expected), Type::BoxType(actual))
             | (Type::Nullable(expected), Type::Nullable(actual)) => self.conformance_type_matches(
                 expected,
@@ -220,6 +221,12 @@ impl Generator {
 
         // Handle references
         match (actual, expected) {
+            (Type::RetainedReference(a), Type::RetainedReference(e))
+            | (Type::BoxType(a), Type::RetainedReference(e))
+            | (Type::RetainedReference(a), Type::RefMut(e))
+            | (Type::RetainedReference(a), Type::Reference(e))
+            | (Type::BoxType(a), Type::RefMut(e))
+            | (Type::BoxType(a), Type::Reference(e)) => return a == e,
             (Type::Reference(a), Type::Reference(e)) => {
                 if a == e {
                     return true;
@@ -252,7 +259,8 @@ impl Generator {
                 return false;
             }
             // `refmut<T>` is a subtype of `ref<T>` and of `refmut<T>` (one-way).
-            (Type::RefMut(a), Type::RefMut(e)) | (Type::RefMut(a), Type::Reference(e)) => {
+            (Type::RefMut(a), Type::RefMut(e)) => return a == e,
+            (Type::RefMut(a), Type::Reference(e)) => {
                 if a == e {
                     return true;
                 }
@@ -390,6 +398,15 @@ impl Generator {
             ParsedType::RefMut(r) => {
                 let ty = self.get_semantic_type(r)?;
                 Ok(Type::RefMut(Box::new(ty)))
+            }
+            ParsedType::RetainedReference(inner) => {
+                let ty = self.get_semantic_type(inner)?;
+                if self.type_contains_ref(&ty) {
+                    return Err(SemanticError::Other(
+                        "A retained reference cannot contain a non-escapable borrowed view".into(),
+                    ));
+                }
+                Ok(Type::RetainedReference(Box::new(ty)))
             }
             ParsedType::Array(a) => {
                 let ty = self.get_semantic_type(a)?;
@@ -826,6 +843,7 @@ impl Generator {
             Type::Array(inner) => format!("array<{}>", self.type_to_string(inner)),
             Type::Reference(inner) => format!("ref {}", self.type_to_string(inner)),
             Type::RefMut(inner) => format!("refmut {}", self.type_to_string(inner)),
+            Type::RetainedReference(inner) => format!("&{}", self.type_to_string(inner)),
             Type::Struct(id) => {
                 // Check bounds to handle type IDs from imported modules
                 if let Some(TypeDefinition::Struct(s)) = self.symbol_table.types.get(*id as usize) {
@@ -901,6 +919,7 @@ fn parsed_type_pos(parsed: &ParsedType) -> (usize, usize) {
         ParsedType::Generic { base, .. } => (base.line, base.col),
         ParsedType::Reference(inner)
         | ParsedType::RefMut(inner)
+        | ParsedType::RetainedReference(inner)
         | ParsedType::Array(inner)
         | ParsedType::Nullable(inner) => parsed_type_pos(inner),
         ParsedType::Function { param_types, .. } => {

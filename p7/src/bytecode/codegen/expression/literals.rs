@@ -480,9 +480,11 @@ impl Generator {
 
         // Generate closure body with captures + params in scope
         let saved_scope = self.local_scope.take();
+        let saved_moved_variables = std::mem::take(&mut self.moved_variables);
+        let saved_moved_params = std::mem::take(&mut self.moved_params);
         self.local_scope = Some(LocalSymbolScope::new(closure_params));
 
-        let body_type = self.generate_expression(body)?;
+        let body_type = self.generate_expression_with_expected_type(body, None)?;
         if self.type_contains_ref(&body_type) {
             return Err(SemanticError::Other(
                 "Closure cannot return a non-escapable borrowed view".into(),
@@ -492,6 +494,8 @@ impl Generator {
         self.builder.ret();
 
         self.local_scope = saved_scope;
+        self.moved_variables = saved_moved_variables;
+        self.moved_params = saved_moved_params;
 
         // Patch the jump
         let after_body = self.builder.next_address();
@@ -500,14 +504,36 @@ impl Generator {
 
         // Push captured values onto the stack (in order)
         for (name, ty, is_param) in &free_vars {
+            self.check_exposed_move(
+                &Expression::Identifier(crate::ast::Identifier::synthetic(name.clone())),
+                ty,
+            )?;
             if let Some(scope) = &self.local_scope {
                 if *is_param {
                     if let Some(param_id) = scope.find_param(name) {
+                        if self.is_param_moved(param_id) {
+                            return Err(SemanticError::UseAfterMove {
+                                name: name.to_string(),
+                                pos: None,
+                            });
+                        }
                         self.builder.ldpar(param_id);
+                        if !ty.is_copy_treated(&self.symbol_table) {
+                            self.mark_param_moved(param_id);
+                        }
                     }
                 } else {
                     if let Some(var_id) = scope.find_variable(name) {
+                        if self.is_variable_moved(var_id) {
+                            return Err(SemanticError::UseAfterMove {
+                                name: name.to_string(),
+                                pos: None,
+                            });
+                        }
                         self.builder.ldvar(var_id);
+                        if !ty.is_copy_treated(&self.symbol_table) {
+                            self.mark_variable_moved(var_id);
+                        }
                     }
                 }
                 self.emit_value_copy(ty);
@@ -598,7 +624,7 @@ impl Generator {
             Expression::ForceUnwrap { operand, .. } => {
                 Self::collect_identifiers_recursive(operand, names);
             }
-            Expression::Ref(inner) | Expression::RefMut(inner) => {
+            Expression::Ref(inner) | Expression::RefMut(inner) | Expression::AddressOf(inner) => {
                 Self::collect_identifiers_recursive(inner, names);
             }
             Expression::Cast { expression, .. } => {

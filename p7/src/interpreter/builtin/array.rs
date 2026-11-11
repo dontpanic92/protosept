@@ -219,30 +219,15 @@ pub(crate) fn array_push(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match box_ref {
-        Data::BoxRef {
-            idx: box_idx,
-            generation,
-        } => {
-            // Get the boxed array
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-
-            // Ensure it's an array
-            match boxed_data {
-                Data::Array(elements) => {
-                    let elements = std::rc::Rc::make_mut(elements);
-                    elements.push(elem);
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "array.push: boxed value must be an array".to_string(),
-                )),
-            }
+    ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(elements) => {
+            std::rc::Rc::make_mut(elements).push(elem);
+            Ok(())
         }
         _ => Err(RuntimeError::Other(
-            "array.push: first argument must be a box reference".to_string(),
+            "array.push: expected an array location".into(),
         )),
-    }
+    })
 }
 
 pub(crate) fn array_clear(ctx: &mut Context) -> ContextResult<()> {
@@ -253,30 +238,15 @@ pub(crate) fn array_clear(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match box_ref {
-        Data::BoxRef {
-            idx: box_idx,
-            generation,
-        } => {
-            // Get the boxed array
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-
-            // Ensure it's an array and clear it
-            match boxed_data {
-                Data::Array(elements) => {
-                    let elements = std::rc::Rc::make_mut(elements);
-                    elements.clear();
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "array.clear: boxed value must be an array".to_string(),
-                )),
-            }
+    ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(elements) => {
+            std::rc::Rc::make_mut(elements).clear();
+            Ok(())
         }
         _ => Err(RuntimeError::Other(
-            "array.clear: first argument must be a box reference".to_string(),
+            "array.clear: expected an array location".into(),
         )),
-    }
+    })
 }
 
 pub(crate) fn array_pop(ctx: &mut Context) -> ContextResult<()> {
@@ -287,32 +257,16 @@ pub(crate) fn array_pop(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match box_ref {
-        Data::BoxRef {
-            idx: box_idx,
-            generation,
-        } => {
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-
-            match boxed_data {
-                Data::Array(elements) => {
-                    let elements = std::rc::Rc::make_mut(elements);
-                    let value = elements.pop();
-                    match value {
-                        Some(elem) => ctx.stack_frame_mut()?.stack.push(Data::some(elem)),
-                        None => ctx.stack_frame_mut()?.stack.push(Data::Null),
-                    }
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "array.pop: boxed value must be an array".to_string(),
-                )),
-            }
-        }
+    let value = ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(elements) => Ok(std::rc::Rc::make_mut(elements).pop()),
         _ => Err(RuntimeError::Other(
-            "array.pop: first argument must be a box reference".to_string(),
+            "array.pop: expected an array location".into(),
         )),
-    }
+    })?;
+    ctx.stack_frame_mut()?
+        .stack
+        .push(value.map(Data::some).unwrap_or(Data::Null));
+    Ok(())
 }
 
 /// Value-array element setter for `xs[i] = v` where `xs` is a non-boxed
@@ -511,40 +465,26 @@ pub(crate) fn array_set(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match (box_ref, index) {
-        (
-            Data::BoxRef {
-                idx: box_idx,
-                generation,
-            },
-            Data::Int(idx),
-        ) => {
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-
-            match boxed_data {
-                Data::Array(elements) => {
-                    let elements = std::rc::Rc::make_mut(elements);
-                    if idx < 0 || (idx as usize) >= elements.len() {
-                        ctx.stack_frame_mut()?.stack.push(Data::Null);
-                        return Ok(());
-                    }
-
-                    let old = std::mem::replace(&mut elements[idx as usize], elem);
-                    ctx.stack_frame_mut()?.stack.push(Data::some(old));
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "array.set: boxed value must be an array".to_string(),
-                )),
-            }
+    let Data::Int(index) = index else {
+        return Err(RuntimeError::Other(
+            "array.set: index must be an integer".into(),
+        ));
+    };
+    let previous = ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(elements) => {
+            let elements = std::rc::Rc::make_mut(elements);
+            Ok(if index >= 0 && (index as usize) < elements.len() {
+                Data::some(std::mem::replace(&mut elements[index as usize], elem))
+            } else {
+                Data::Null
+            })
         }
-        (Data::BoxRef { .. }, _) => Err(RuntimeError::Other(
-            "array.set: index must be an integer".to_string(),
-        )),
         _ => Err(RuntimeError::Other(
-            "array.set: first argument must be a box reference".to_string(),
+            "array.set: expected an array location".into(),
         )),
-    }
+    })?;
+    ctx.stack_frame_mut()?.stack.push(previous);
+    Ok(())
 }
 
 pub(crate) fn array_insert(ctx: &mut Context) -> ContextResult<()> {
@@ -564,32 +504,21 @@ pub(crate) fn array_insert(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match (box_ref, index) {
-        (
-            Data::BoxRef {
-                idx: box_idx,
-                generation,
-            },
-            Data::Int(idx),
-        ) => {
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-            match boxed_data {
-                Data::Array(elements) => {
-                    let elements = std::rc::Rc::make_mut(elements);
-                    let len = elements.len() as i64;
-                    let clamped = idx.max(0).min(len) as usize;
-                    elements.insert(clamped, elem);
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "array.insert: boxed value must be an array".to_string(),
-                )),
-            }
+    let Data::Int(index) = index else {
+        return Err(RuntimeError::Other(
+            "array.insert: index must be an integer".into(),
+        ));
+    };
+    ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(elements) => {
+            let elements = std::rc::Rc::make_mut(elements);
+            elements.insert(index.max(0).min(elements.len() as i64) as usize, elem);
+            Ok(())
         }
         _ => Err(RuntimeError::Other(
-            "array.insert: invalid arguments".to_string(),
+            "array.insert: expected an array location".into(),
         )),
-    }
+    })
 }
 
 pub(crate) fn array_remove(ctx: &mut Context) -> ContextResult<()> {
@@ -604,35 +533,26 @@ pub(crate) fn array_remove(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match (box_ref, index) {
-        (
-            Data::BoxRef {
-                idx: box_idx,
-                generation,
-            },
-            Data::Int(idx),
-        ) => {
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-            match boxed_data {
-                Data::Array(elements) => {
-                    let elements = std::rc::Rc::make_mut(elements);
-                    if idx < 0 || (idx as usize) >= elements.len() {
-                        ctx.stack_frame_mut()?.stack.push(Data::Null);
-                        return Ok(());
-                    }
-                    let removed = elements.remove(idx as usize);
-                    ctx.stack_frame_mut()?.stack.push(Data::some(removed));
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "array.remove: boxed value must be an array".to_string(),
-                )),
-            }
+    let Data::Int(index) = index else {
+        return Err(RuntimeError::Other(
+            "array.remove: index must be an integer".into(),
+        ));
+    };
+    let removed = ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(elements) => {
+            let elements = std::rc::Rc::make_mut(elements);
+            Ok(if index >= 0 && (index as usize) < elements.len() {
+                Data::some(elements.remove(index as usize))
+            } else {
+                Data::Null
+            })
         }
         _ => Err(RuntimeError::Other(
-            "array.remove: invalid arguments".to_string(),
+            "array.remove: expected an array location".into(),
         )),
-    }
+    })?;
+    ctx.stack_frame_mut()?.stack.push(removed);
+    Ok(())
 }
 
 pub(crate) fn array_index_of(ctx: &mut Context) -> ContextResult<()> {

@@ -795,7 +795,10 @@ unsafe extern "C" fn value_kind(api: *const P7CallApi, value: P7Value) -> P7Valu
             Some(Data::Foreign { .. })
             | Some(Data::BoxRef { .. })
             | Some(Data::ProtoBoxRef { .. })
-            | Some(Data::ProtoRefRef { .. }) => P7ValueKind::Foreign,
+            | Some(Data::ProtoRefRef { .. })
+            | Some(Data::ManagedReference {
+                dispatch: Some(_), ..
+            }) => P7ValueKind::Foreign,
             Some(Data::Null) => P7ValueKind::Null,
             Some(_) => P7ValueKind::Other,
             None => P7ValueKind::Invalid,

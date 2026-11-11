@@ -206,7 +206,7 @@ impl Generator {
                 pos: identifier.pos(),
             })?;
 
-        self.builder.stvar(var_id);
+        self.builder.initvar(var_id);
         Ok(Type::Primitive(PrimitiveType::Unit))
     }
 
@@ -254,7 +254,7 @@ impl Generator {
                 }
 
                 // Generate RHS expression (pushes struct value on stack)
-                self.generate_expression(expression)?;
+                self.generate_destructure_source(expression)?;
 
                 // Extract and bind each field
                 for (field_idx, sub_pat) in field_patterns.iter().enumerate() {
@@ -282,7 +282,7 @@ impl Generator {
                                 name: id.name.to_string(),
                                 pos: id.pos(),
                             })?;
-                        self.builder.stvar(var_id);
+                        self.builder.initvar(var_id);
                     }
                 }
 
@@ -327,7 +327,7 @@ impl Generator {
                             });
                         }
 
-                        self.generate_expression(expression)?;
+                        self.generate_destructure_source(expression)?;
 
                         for (field_idx, sub_pat) in sub_patterns.iter().enumerate() {
                             if !sub_pat.is_wildcard()
@@ -353,7 +353,7 @@ impl Generator {
                                         name: id.name.to_string(),
                                         pos: id.pos(),
                                     })?;
-                                self.builder.stvar(var_id);
+                                self.builder.initvar(var_id);
                             }
                         }
 
@@ -400,7 +400,7 @@ impl Generator {
                         }
 
                         // Generate RHS expression
-                        self.generate_expression(expression)?;
+                        self.generate_destructure_source(expression)?;
 
                         // Extract and bind each payload field
                         for (field_idx, sub_pat) in sub_patterns.iter().enumerate() {
@@ -420,7 +420,7 @@ impl Generator {
                                         name: id.name.to_string(),
                                         pos: id.pos(),
                                     })?;
-                                self.builder.stvar(var_id);
+                                self.builder.initvar(var_id);
                             }
                         }
 
@@ -442,7 +442,7 @@ impl Generator {
 
             Pattern::TuplePattern { sub_patterns } => {
                 // Generate RHS expression (should be a tuple)
-                let rhs_type = self.generate_expression(expression)?;
+                let rhs_type = self.generate_destructure_source(expression)?;
 
                 let element_types = match &rhs_type {
                     Type::Tuple(types) => types.clone(),
@@ -482,7 +482,7 @@ impl Generator {
                                 name: id.name.to_string(),
                                 pos: id.pos(),
                             })?;
-                        self.builder.stvar(var_id);
+                        self.builder.initvar(var_id);
                     }
                 }
 
@@ -1311,6 +1311,17 @@ impl Generator {
         // require a `Type::TypeParameter` form the rest of the type system
         // doesn't carry, so we keep `methods` empty in the generic case.
         let mut methods_with_types: Vec<(InternedString, Vec<Type>, Option<Type>)> = Vec::new();
+        for method in &methods {
+            if method
+                .return_type
+                .as_ref()
+                .is_some_and(Self::parsed_type_has_view)
+            {
+                return Err(SemanticError::Other(
+                    "Protocol methods cannot return a non-escapable borrowed view".into(),
+                ));
+            }
+        }
         if type_parameters.is_empty() {
             for m in &methods {
                 let mut params = Vec::new();
@@ -2387,6 +2398,9 @@ impl Generator {
             Type::RefMut(inner) => Type::RefMut(Box::new(
                 self.map_type_from_module(module, inner, type_map)?,
             )),
+            Type::RetainedReference(inner) => Type::RetainedReference(Box::new(
+                self.map_type_from_module(module, inner, type_map)?,
+            )),
             Type::Array(inner) => Type::Array(Box::new(
                 self.map_type_from_module(module, inner, type_map)?,
             )),
@@ -2473,12 +2487,12 @@ fn map_host_return_ty(
             Type::Primitive(PrimitiveType::String) => H::String,
             Type::Nullable(inner) => H::Optional(Box::new(map_ty(inner, symbol_table))),
             Type::Array(inner) => H::Array(Box::new(map_ty(inner, symbol_table))),
-            // `box<T>`, `ref<T>` and `handle<T>` are handle-copy wrappers
-            // (see `Type::is_copy_treated`); on the host ABI they are
-            // indistinguishable from `T` itself, so unwrap and recurse.
-            Type::BoxType(inner) | Type::Reference(inner) | Type::HandleType(inner) => {
-                map_ty(inner, symbol_table)
-            }
+            // Wrappers share the existing host descriptor. Retained results
+            // are normalized separately and must have an owned backing cell.
+            Type::BoxType(inner)
+            | Type::Reference(inner)
+            | Type::RetainedReference(inner)
+            | Type::HandleType(inner) => map_ty(inner, symbol_table),
             Type::Proto(type_id) => {
                 if let Some(TypeDefinition::Proto(proto)) =
                     symbol_table.types.get(*type_id as usize)

@@ -36,6 +36,7 @@ mod expression;
 mod helpers;
 mod monomorph;
 mod patterns;
+mod places;
 mod sam;
 mod statement;
 mod structs;
@@ -884,6 +885,7 @@ impl Generator {
             Type::Reference(_) | Type::RefMut(_) => true,
             Type::Array(inner) => self.type_contains_ref(inner),
             Type::BoxType(inner) => self.type_contains_ref(inner),
+            Type::RetainedReference(inner) => self.type_contains_ref(inner),
             Type::HandleType(inner) => self.type_contains_ref(inner),
             Type::Nullable(inner) => self.type_contains_ref(inner),
             Type::Tuple(elements) => elements.iter().any(|t| self.type_contains_ref(t)),
@@ -1276,6 +1278,14 @@ impl Generator {
             };
         }
 
+        let scoped_locals = self.local_scope.as_ref().unwrap().current_scope_variables();
+        for index in scoped_locals {
+            let ty = self.local_scope.as_ref().unwrap().get_variable_type(index);
+            if self.type_contains_ref(&ty) {
+                self.builder
+                    .add_instruction(crate::bytecode::Instruction::ClearLocal(index));
+            }
+        }
         self.local_scope.as_mut().unwrap().pop_scope();
 
         Ok(ty)

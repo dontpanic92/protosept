@@ -522,6 +522,18 @@ impl Parser {
     }
 
     fn parse_unary_expression(&mut self) -> ParseResult<Expression> {
+        if self.peek_match(TokenType::Ampersand) {
+            self.consume();
+            return Ok(Expression::AddressOf(Box::new(
+                self.parse_unary_expression()?,
+            )));
+        }
+        if self.peek_match(TokenType::And) {
+            self.consume();
+            return Ok(Expression::AddressOf(Box::new(Expression::AddressOf(
+                Box::new(self.parse_unary_expression()?),
+            ))));
+        }
         if let Some(token) = self.peek()
             && UNARY_OPERATIONS.contains(&token.token_type)
         {

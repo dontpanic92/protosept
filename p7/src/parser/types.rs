@@ -9,6 +9,16 @@ impl Parser {
     pub(crate) fn parse_type(&mut self) -> ParseResult<Type> {
         if let Some(token) = self.peek() {
             match &token.token_type {
+                TokenType::Ampersand => {
+                    self.consume();
+                    Ok(Type::RetainedReference(Box::new(self.parse_type()?)))
+                }
+                TokenType::And => {
+                    self.consume();
+                    Ok(Type::RetainedReference(Box::new(Type::RetainedReference(
+                        Box::new(self.parse_type()?),
+                    ))))
+                }
                 TokenType::Question => {
                     self.consume();
                     // ?Type syntax

@@ -158,6 +158,26 @@ impl RuntimeMap {
         })
     }
 
+    pub(crate) fn get_key(&self, key: &MapKey) -> Option<&Data> {
+        match &self.storage {
+            RuntimeMapStorage::Small(entries) => entries
+                .iter()
+                .find(|entry| &entry.key_hash == key)
+                .map(|entry| &entry.value),
+            RuntimeMapStorage::Large(entries) => entries.get(key).map(|entry| &entry.value),
+        }
+    }
+
+    pub(crate) fn get_key_mut(&mut self, key: &MapKey) -> Option<&mut Data> {
+        match &mut self.storage {
+            RuntimeMapStorage::Small(entries) => entries
+                .iter_mut()
+                .find(|entry| &entry.key_hash == key)
+                .map(|entry| &mut entry.value),
+            RuntimeMapStorage::Large(entries) => entries.get_mut(key).map(|entry| &mut entry.value),
+        }
+    }
+
     pub(crate) fn contains_key(&self, key: &Data) -> ContextResult<bool> {
         let key_hash = MapKey::try_from_data(key)?;
         Ok(match &self.storage {
@@ -287,7 +307,7 @@ impl Hash for MapKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Data {
     Int(i64),
     Float(f64),
@@ -366,6 +386,90 @@ pub enum Data {
         owned: bool,
         handle_generation: Option<u64>,
     },
+}
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) | (Self::Exception(a), Self::Exception(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::StructRef(a), Self::StructRef(b)) => a == b,
+            (
+                Self::BoxRef {
+                    idx: a,
+                    generation: ag,
+                },
+                Self::BoxRef {
+                    idx: b,
+                    generation: bg,
+                },
+            ) => a == b && ag == bg,
+            (
+                Self::ManagedReference { location: a, .. },
+                Self::ManagedReference { location: b, .. },
+            ) => a == b,
+            (
+                Self::ProtoBoxRef {
+                    box_idx: a,
+                    generation: ag,
+                    concrete_type_id: at,
+                    origin_module_idx: am,
+                },
+                Self::ProtoBoxRef {
+                    box_idx: b,
+                    generation: bg,
+                    concrete_type_id: bt,
+                    origin_module_idx: bm,
+                },
+            ) => a == b && ag == bg && at == bt && am == bm,
+            (
+                Self::ProtoRefRef {
+                    ref_idx: a,
+                    generation: ag,
+                    concrete_type_id: at,
+                    origin_module_idx: am,
+                },
+                Self::ProtoRefRef {
+                    ref_idx: b,
+                    generation: bg,
+                    concrete_type_id: bt,
+                    origin_module_idx: bm,
+                },
+            ) => a == b && ag == bg && at == bt && am == bm,
+            (Self::Null, Self::Null) => true,
+            (Self::Some(a), Self::Some(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) | (Self::Tuple(a), Self::Tuple(b)) => a == b,
+            (Self::Map(a), Self::Map(b)) => a == b,
+            (
+                Self::Closure {
+                    func_addr: a,
+                    module_idx: am,
+                    captures: ac,
+                },
+                Self::Closure {
+                    func_addr: b,
+                    module_idx: bm,
+                    captures: bc,
+                },
+            ) => a == b && am == bm && ac == bc,
+            (
+                Self::Foreign {
+                    type_tag: a,
+                    handle: ah,
+                    owned: ao,
+                    handle_generation: ag,
+                },
+                Self::Foreign {
+                    type_tag: b,
+                    handle: bh,
+                    owned: bo,
+                    handle_generation: bg,
+                },
+            ) => a == b && ah == bh && ao == bo && ag == bg,
+            _ => false,
+        }
+    }
 }
 
 impl Data {
@@ -621,8 +725,12 @@ impl super::Context {
     pub(crate) fn values_equal(&self, left: &Data, right: &Data) -> ContextResult<bool> {
         let mut pending = vec![(left, right)];
         let mut structs = std::collections::HashSet::new();
+        let mut views = std::collections::HashSet::new();
         while let Some((left, right)) = pending.pop() {
             match (left, right) {
+                (Data::Int(integer), Data::Float(float))
+                | (Data::Float(float), Data::Int(integer))
+                    if *integer as f64 == *float => {}
                 (Data::StructRef(left), Data::StructRef(right)) => {
                     if !structs.insert((*left, *right)) {
                         continue;
@@ -667,7 +775,30 @@ impl super::Context {
                         location: right, ..
                     },
                 ) => {
-                    if left != right {
+                    self.read_location(left)?;
+                    self.read_location(right)?;
+                    if !left.retainable && !right.retainable {
+                        if views.insert((left.clone(), right.clone())) {
+                            pending.push((self.read_location(left)?, self.read_location(right)?));
+                        }
+                    } else if left != right {
+                        return Ok(false);
+                    }
+                }
+                (
+                    Data::ManagedReference { location, .. },
+                    Data::BoxRef { .. } | Data::ProtoBoxRef { .. },
+                )
+                | (
+                    Data::BoxRef { .. } | Data::ProtoBoxRef { .. },
+                    Data::ManagedReference { location, .. },
+                ) => {
+                    let other = if matches!(left, Data::ManagedReference { .. }) {
+                        right
+                    } else {
+                        left
+                    };
+                    if *location != self.location_from_data(other.clone())? {
                         return Ok(false);
                     }
                 }

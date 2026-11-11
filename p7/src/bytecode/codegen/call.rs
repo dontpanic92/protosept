@@ -22,6 +22,11 @@ impl Generator {
 
     fn receiver_compatible(actual: &Type, expected: &Type) -> bool {
         match expected {
+            Type::RetainedReference(expected_inner) => matches!(
+                actual,
+                Type::RetainedReference(actual_inner) | Type::BoxType(actual_inner)
+                    if actual_inner == expected_inner
+            ),
             Type::BoxType(expected_inner) => {
                 matches!(actual, Type::BoxType(actual_inner) if actual_inner.as_ref() == expected_inner.as_ref())
             }
@@ -29,13 +34,16 @@ impl Generator {
             Type::Reference(expected_inner) => match actual {
                 Type::Reference(actual_inner)
                 | Type::RefMut(actual_inner)
+                | Type::RetainedReference(actual_inner)
                 | Type::BoxType(actual_inner) => actual_inner.as_ref() == expected_inner.as_ref(),
                 other => other == expected_inner.as_ref(),
             },
             // `refmut self` (mutable) accepts a `refmut`/`box` handle or a value place
             // (mutability of a value place is checked at the call site), but NOT `ref`.
             Type::RefMut(expected_inner) => match actual {
-                Type::RefMut(actual_inner) | Type::BoxType(actual_inner) => {
+                Type::RefMut(actual_inner)
+                | Type::BoxType(actual_inner)
+                | Type::RetainedReference(actual_inner) => {
                     actual_inner.as_ref() == expected_inner.as_ref()
                 }
                 Type::Reference(_) => false,
@@ -319,12 +327,13 @@ impl Generator {
         // the stack before the arguments.
         let object_ty = self.generate_expression(object.clone())?;
         let type_id = match &object_ty {
-            Type::Reference(inner) | Type::RefMut(inner) | Type::BoxType(inner) => {
-                match inner.as_ref() {
-                    Type::Struct(id) | Type::Enum(id) => Some(*id),
-                    _ => None,
-                }
-            }
+            Type::Reference(inner)
+            | Type::RefMut(inner)
+            | Type::BoxType(inner)
+            | Type::RetainedReference(inner) => match inner.as_ref() {
+                Type::Struct(id) | Type::Enum(id) => Some(*id),
+                _ => None,
+            },
             Type::Struct(id) | Type::Enum(id) => Some(*id),
             _ => None,
         };
@@ -942,7 +951,9 @@ impl Generator {
                     // Check if the field name is a valid method on this type
                     let deref_ty = match ty {
                         Type::BoxType(inner) => *inner,
-                        Type::Reference(inner) | Type::RefMut(inner) => *inner,
+                        Type::Reference(inner)
+                        | Type::RefMut(inner)
+                        | Type::RetainedReference(inner) => *inner,
                         other => other,
                     };
                     if let Type::Array(_) = deref_ty {
@@ -1420,7 +1431,16 @@ impl Generator {
         call_col: usize,
     ) -> SaResult<Type> {
         // Generate the object expression first (pushes receiver on stack)
-        let object_ty = self.generate_expression(object.as_ref().clone())?;
+        let object_ty = if (self.supports_fixed_place(object)
+            || Self::contains_element_place(object))
+            && matches!(
+                self.infer_place_type(object),
+                Some(Type::Struct(_) | Type::Enum(_))
+            ) {
+            self.generate_temporary_place_address(object.as_ref().clone(), false)?
+        } else {
+            self.generate_expression(object.as_ref().clone())?
+        };
 
         // Try proto dispatch for box<Proto> or ref<Proto>
         if let Some(result) =
@@ -1493,6 +1513,7 @@ impl Generator {
             Type::BoxType(inner)
             | Type::Reference(inner)
             | Type::RefMut(inner)
+            | Type::RetainedReference(inner)
             | Type::HandleType(inner) => match inner.as_ref() {
                 Type::Proto(id) => (Some(*id), Vec::new()),
                 Type::ProtoGeneric { base, args } => (Some(*base), args.clone()),
@@ -1612,7 +1633,8 @@ impl Generator {
         if let Some(receiver_ty) = method_params.first() {
             let object_is_box = matches!(object_ty, Type::BoxType(_));
             let object_is_ref = matches!(object_ty, Type::Reference(_));
-            let object_is_refmut = matches!(object_ty, Type::RefMut(_));
+            let object_is_refmut =
+                matches!(object_ty, Type::RefMut(_) | Type::RetainedReference(_));
             // `handle<F>` is a persistent, non-owning, read-only identity
             // (never mutable, never `box`-owning), so it auto-borrows into
             // `ref self` methods only — the same as a plain `ref<F>` caller.
@@ -1661,7 +1683,9 @@ impl Generator {
         self.builder
             .add_instruction(Instruction::CallProtoMethod(proto_id, method_hash));
 
-        Ok(method_return.unwrap_or(Type::Primitive(PrimitiveType::Unit)))
+        let return_type = method_return.unwrap_or(Type::Primitive(PrimitiveType::Unit));
+        self.normalize_retained_result(&return_type);
+        Ok(return_type)
     }
 
     /// Tries to handle primitive method calls (e.g., string methods)
@@ -1679,14 +1703,22 @@ impl Generator {
                 Type::Primitive(p) => Some(p),
                 _ => None,
             },
-            Type::Reference(inner) | Type::RefMut(inner) => match inner.as_ref() {
-                Type::Primitive(p) => Some(p),
-                _ => None,
-            },
+            Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
+                match inner.as_ref() {
+                    Type::Primitive(p) => Some(p),
+                    _ => None,
+                }
+            }
             _ => None,
         };
 
         if let Some(prim_ty) = prim_ty {
+            if matches!(
+                object_ty,
+                Type::Reference(_) | Type::RefMut(_) | Type::RetainedReference(_)
+            ) {
+                self.builder.view_load();
+            }
             let result =
                 self.handle_primitive_method_call(prim_ty, field, arguments, call_line, call_col)?;
             return Ok(Some(result));
@@ -1792,7 +1824,7 @@ impl Generator {
         let is_array_ty = match object_ty {
             Type::Array(_) => true,
             Type::BoxType(inner) => matches!(inner.as_ref(), Type::Array(_)),
-            Type::Reference(inner) | Type::RefMut(inner) => {
+            Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
                 matches!(inner.as_ref(), Type::Array(_))
             }
             _ => false,
@@ -1824,10 +1856,12 @@ impl Generator {
                 Type::Map(k, v) => (k.as_ref().clone(), v.as_ref().clone()),
                 _ => return Ok(None),
             },
-            Type::Reference(inner) | Type::RefMut(inner) => match inner.as_ref() {
-                Type::Map(k, v) => (k.as_ref().clone(), v.as_ref().clone()),
-                _ => return Ok(None),
-            },
+            Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
+                match inner.as_ref() {
+                    Type::Map(k, v) => (k.as_ref().clone(), v.as_ref().clone()),
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
 
@@ -1849,12 +1883,13 @@ impl Generator {
     ) -> SaResult<Type> {
         // Extract the type_id for source_module lookup (works for both struct and enum)
         let type_id_opt = match object_ty {
-            Type::Reference(inner) | Type::RefMut(inner) | Type::BoxType(inner) => {
-                match inner.as_ref() {
-                    Type::Struct(id) | Type::Enum(id) => Some(*id),
-                    _ => None,
-                }
-            }
+            Type::Reference(inner)
+            | Type::RefMut(inner)
+            | Type::BoxType(inner)
+            | Type::RetainedReference(inner) => match inner.as_ref() {
+                Type::Struct(id) | Type::Enum(id) => Some(*id),
+                _ => None,
+            },
             Type::Struct(id) | Type::Enum(id) => Some(*id),
             _ => None,
         };
@@ -1898,7 +1933,10 @@ impl Generator {
             // rejected while `let mut s = S(); s.mutate()` is allowed. Handle
             // receivers (`box`/`refmut`) carry their own mutability.
             if matches!(function_def.params.first(), Some(Type::RefMut(_)))
-                && !matches!(object_ty, Type::BoxType(_) | Type::RefMut(_))
+                && !matches!(
+                    object_ty,
+                    Type::BoxType(_) | Type::RefMut(_) | Type::RetainedReference(_)
+                )
                 && let Some(obj) = object_expr
                 && !self.is_mutable_place(obj)
             {
@@ -1909,6 +1947,14 @@ impl Generator {
                 )));
             }
             let param_names_full = &function_def.param_names;
+            if matches!(
+                function_def.params.first(),
+                Some(Type::Struct(_) | Type::Enum(_))
+            ) && let Some(object) = object_expr
+            {
+                self.check_exposed_move(object, &function_def.params[0])?;
+            }
+            self.adapt_method_receiver(object_ty, &function_def.params[0]);
             let param_default_thunks = function_def.default_thunks_skipping(1);
 
             let type_symbol = self
@@ -1993,6 +2039,15 @@ impl Generator {
             field.line,
             field.col,
         )?;
+
+        if matches!(
+            mapped_params_full.first(),
+            Some(Type::Struct(_) | Type::Enum(_))
+        ) && let Some(object) = object_expr
+        {
+            self.check_exposed_move(object, &mapped_params_full[0])?;
+        }
+        self.adapt_method_receiver(object_ty, &mapped_params_full[0]);
 
         let ordered_exprs = self.process_arguments(
             &format!("{}.{}", type_name, field.name),
@@ -2081,6 +2136,7 @@ impl Generator {
             Type::BoxType(inner)
             | Type::Reference(inner)
             | Type::RefMut(inner)
+            | Type::RetainedReference(inner)
             | Type::HandleType(inner) => {
                 let Type::Proto(proto_id) = inner.as_ref() else {
                     return Ok(None);

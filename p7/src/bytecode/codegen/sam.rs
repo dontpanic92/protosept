@@ -74,10 +74,12 @@ impl Generator {
             return Ok(None);
         }
         match &method_params[0] {
-            Type::Reference(inner) | Type::RefMut(inner) => match inner.as_ref() {
-                Type::Proto(pid) if *pid == proto_id => {}
-                _ => return Ok(None),
-            },
+            Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
+                match inner.as_ref() {
+                    Type::Proto(pid) if *pid == proto_id => {}
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         }
 
@@ -108,6 +110,11 @@ impl Generator {
         let method_return_resolved = method_return_type
             .clone()
             .unwrap_or(Type::Primitive(PrimitiveType::Unit));
+        if self.type_contains_ref(&method_return_resolved) {
+            return Err(SemanticError::Other(
+                "Protocol closures cannot return a non-escapable borrowed view".into(),
+            ));
+        }
 
         // 3. Collect free variables (captures) referenced by the body.
         let referenced = collect_identifiers(&body);
@@ -133,17 +140,13 @@ impl Generator {
             }
         }
 
-        // Captures by value across the SAM boundary. `ref<T>` is
-        // permitted because the synthesized struct's lifetime is
-        // strictly bounded by the enclosing method's frame: the
-        // `box<F>` host value collects when its `ComRc` drops at the
-        // end of the receiving host method's call, which is itself
-        // nested inside the call that elaborated this closure. Storing
-        // a `ref<T>` view as a field therefore cannot let the view
-        // escape its original frame in v1.
-        // (The general `struct[F] X(...)` rule still forbids `ref<T>`
-        //  fields; SAM is exempt because its struct is invisible to
-        //  user code.)
+        for (_, ty, _) in &free_vars {
+            if self.type_contains_ref(ty) {
+                return Err(SemanticError::Other(
+                    "Cannot capture a non-escapable borrowed view in a protocol closure".into(),
+                ));
+            }
+        }
 
         // 4. Synthesize anonymous struct type listing F in its
         //    conformance bracket, with captures as fields.
@@ -318,16 +321,15 @@ impl Generator {
         // 8. Emit the call-site code: push captures, NewStruct, BoxAlloc,
         //    BoxToProto. (No conditional GC barrier: BoxAlloc handles
         //    that internally.)
-        for (name, _ty, is_param) in &free_vars {
-            if let Some(scope) = &self.local_scope {
-                if *is_param {
-                    if let Some(param_id) = scope.find_param(name) {
-                        self.builder.ldpar(param_id);
-                    }
-                } else if let Some(var_id) = scope.find_variable(name) {
-                    self.builder.ldvar(var_id);
-                }
-            }
+        for (name, _, _) in &free_vars {
+            self.generate_expression_with_expected_type(
+                Expression::Identifier(crate::ast::Identifier {
+                    name: name.clone(),
+                    line: 0,
+                    col: 0,
+                }),
+                None,
+            )?;
         }
         self.builder.newstruct(free_vars.len() as u32);
         self.builder.box_alloc();
@@ -404,9 +406,10 @@ fn collect_identifiers_rec(expr: &Expression, names: &mut Vec<InternedString>) {
             collect_identifiers_rec(index, names);
         }
         Expression::ForceUnwrap { operand, .. } => collect_identifiers_rec(operand, names),
-        Expression::Ref(inner) | Expression::BlockValue(inner) => {
-            collect_identifiers_rec(inner, names)
-        }
+        Expression::Ref(inner)
+        | Expression::RefMut(inner)
+        | Expression::AddressOf(inner)
+        | Expression::BlockValue(inner) => collect_identifiers_rec(inner, names),
         Expression::Cast { expression, .. } => collect_identifiers_rec(expression, names),
         Expression::Loop { body, .. } => collect_identifiers_rec(body, names),
         Expression::While {
@@ -565,6 +568,12 @@ fn rewrite_captures(expr: Expression, captures: &HashSet<InternedString>) -> Exp
                 .collect(),
         },
         Expression::Ref(inner) => Expression::Ref(Box::new(rewrite_captures(*inner, captures))),
+        Expression::RefMut(inner) => {
+            Expression::RefMut(Box::new(rewrite_captures(*inner, captures)))
+        }
+        Expression::AddressOf(inner) => {
+            Expression::AddressOf(Box::new(rewrite_captures(*inner, captures)))
+        }
         Expression::BlockValue(inner) => {
             Expression::BlockValue(Box::new(rewrite_captures(*inner, captures)))
         }

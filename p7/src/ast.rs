@@ -50,6 +50,7 @@ pub enum Type {
     },
     /// Tuple type: (T1, T2, ..., Tn) where n >= 2
     Tuple(Vec<Type>),
+    RetainedReference(Box<Type>),
 }
 
 impl Type {
@@ -62,6 +63,7 @@ impl Type {
             Type::RefMut(r) => {
                 format!("refmut<{}>", r.get_name())
             }
+            Type::RetainedReference(r) => format!("&{}", r.get_name()),
             Type::Array(a) => {
                 format!("{}[]", a.get_name())
             }
@@ -230,6 +232,7 @@ pub enum Expression {
 
     Ref(Box<Expression>),
     RefMut(Box<Expression>),
+    AddressOf(Box<Expression>),
 
     BlockValue(Box<Expression>),
 
@@ -447,6 +450,7 @@ impl Expression {
             }
             Expression::Ref(expr) => format!("ref({})", expr.get_name()),
             Expression::RefMut(expr) => format!("refmut({})", expr.get_name()),
+            Expression::AddressOf(expr) => format!("&{}", expr.get_name()),
             Expression::GenericInstantiation { base, type_args } => {
                 let args = type_args
                     .iter()
@@ -493,6 +497,7 @@ impl Expression {
             Expression::FieldAccess { object: _, field } => (field.line, field.col),
             Expression::Ref(expr) => expr.get_pos(),
             Expression::RefMut(expr) => expr.get_pos(),
+            Expression::AddressOf(expr) => expr.get_pos(),
             Expression::GenericInstantiation { base, .. } => (base.line, base.col),
             Expression::QualifiedGenericInstantiation { field, .. } => (field.line, field.col),
             Expression::Cast { expression, .. } => expression.get_pos(),

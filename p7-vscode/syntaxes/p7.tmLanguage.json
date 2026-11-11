@@ -65,7 +65,11 @@
         },
         {
           "name": "keyword.operator.p7",
-          "match": "\\b(ref|box|null)\\b"
+          "match": "\\b(ref|refmut|box|null)\\b"
+        },
+        {
+          "name": "keyword.operator.reference.p7",
+          "match": "&(?![&=])"
         }
       ]
     },

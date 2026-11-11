@@ -13,7 +13,7 @@ Protosept’s design centers on making code easy to review and reason about, esp
 
 - **Statically typed, scripting feel**: lightweight syntax and fast iteration, backed by compile-time type checking.
 - **Auditability-first**: syntax and semantics aim to make intent, data flow, and “what happens at runtime” obvious during human review.
-- **Explicit data semantics**: signatures distinguish plain values (`T`), borrowed views (`ref<T>`), and owned GC-heap handles (`box<T>`).
+- **Explicit data semantics**: signatures distinguish plain values (`T`), retained shared mutable references (`&T`), scoped views (`ref<T>` / `refmut<T>`), and fresh GC-heap cells (`box<T>`).
 - **Correctness by default**: nullability is explicit (e.g. `?T`), and the language favors making error-prone behavior visible at the type level.
 - **Tooling-friendly**: the compiler can support shorthands for authoring, while tooling can canonize code to a more explicit, unambiguous form for review.
 - **Embedding/host interop**: the ownership/borrowing model is meant to map cleanly onto host systems for predictable integration.
@@ -26,6 +26,12 @@ The syntax below is intended to showcase the “shape” of the language (and la
 // Values vs borrows vs heap handles
 fn add_one(x: ref<int>) -> int {
   *x + 1
+}
+
+// Taking an address preserves the local slot beyond its creator's frame.
+fn counter() -> &int {
+  let mut value = 0;
+  &value
 }
 
 // Protos (structural interfaces) + dynamic dispatch via box<Proto>
@@ -79,7 +85,7 @@ fn main() -> int {
   let bumped = add_one(&base);
 
   // Heap allocation (box) + cast to protocol for dynamic dispatch
-  // Sigil ^Dog is a short hand of `box(Dog)`
+  // box(...) creates fresh managed storage; &place references an existing slot.
   let dog = ^Dog(name = "Rex");
   let cat = ^Cat(name = "Mittens");
 

@@ -315,6 +315,18 @@ pub enum Instruction {
     CopyValue,
     #[brw(magic = 66u8)]
     Swap,
+    /// Resolve a scoped view, accepting legacy raw borrowed values.
+    #[brw(magic = 67u8)]
+    ViewLoad,
+    /// Normalize a scoped view to a location without increasing its capability.
+    #[brw(magic = 68u8)]
+    ViewLocation,
+    #[brw(magic = 69u8)]
+    ProjectElement,
+    #[brw(magic = 70u8)]
+    ClearLocal(u32),
+    #[brw(magic = 71u8)]
+    ScopedView,
 }
 
 pub fn disassemble(instructions: &[u8]) -> Vec<Instruction> {

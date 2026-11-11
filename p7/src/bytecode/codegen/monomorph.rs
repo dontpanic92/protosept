@@ -978,6 +978,9 @@ impl Generator {
                 ParsedType::Reference(Box::new(self.type_to_parsed_type(inner)))
             }
             Type::RefMut(inner) => ParsedType::RefMut(Box::new(self.type_to_parsed_type(inner))),
+            Type::RetainedReference(inner) => {
+                ParsedType::RetainedReference(Box::new(self.type_to_parsed_type(inner)))
+            }
             Type::Array(inner) => ParsedType::Array(Box::new(self.type_to_parsed_type(inner))),
             Type::BoxType(inner) => ParsedType::Generic {
                 base: Identifier {
@@ -1121,6 +1124,9 @@ impl Generator {
             ParsedType::RefMut(inner) => {
                 ParsedType::RefMut(Box::new(self.substitute_parsed_type(inner, substitution)))
             }
+            ParsedType::RetainedReference(inner) => ParsedType::RetainedReference(Box::new(
+                self.substitute_parsed_type(inner, substitution),
+            )),
             ParsedType::Array(inner) => {
                 ParsedType::Array(Box::new(self.substitute_parsed_type(inner, substitution)))
             }
@@ -1229,6 +1235,20 @@ impl Generator {
                             TypeDefinition::Proto(p) => &p.qualified_name,
                             _ => "",
                         };
+                        if (proto_name == "Copy" || proto_name.ends_with(".Copy"))
+                            && concrete_type.is_copy_treated(&self.symbol_table)
+                        {
+                            continue;
+                        }
+                        if matches!(concrete_type, Type::RetainedReference(_)) {
+                            if proto_name == "Eq" || proto_name.ends_with(".Eq") {
+                                continue;
+                            }
+                            return Err(SemanticError::Other(format!(
+                                "Retained references do not implicitly satisfy '{}'",
+                                bound_name
+                            )));
+                        }
                         let is_builtin_proto = proto_name.ends_with(".Hash")
                             || proto_name == "Hash"
                             || proto_name.ends_with(".Eq")

@@ -93,6 +93,14 @@ impl ByteCodeBuilder {
         self.add_instruction(Instruction::Swap);
     }
 
+    pub fn view_load(&mut self) {
+        self.add_instruction(Instruction::ViewLoad);
+    }
+
+    pub fn view_location(&mut self) {
+        self.add_instruction(Instruction::ViewLocation);
+    }
+
     /// Load a field from a struct value (by field index).
     pub fn ldfield(&mut self, field_index: u32) {
         self.add_instruction(Instruction::Ldfield(field_index));

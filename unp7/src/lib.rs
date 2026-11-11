@@ -314,6 +314,11 @@ fn format_instruction(entry: &InstEntry, module: &Module) -> String {
         Instruction::Initvar(index) => format!("{}  initvar {}", offset_hex, index),
         Instruction::CopyValue => format!("{}  copy_value", offset_hex),
         Instruction::Swap => format!("{}  swap", offset_hex),
+        Instruction::ViewLoad => format!("{}  view_load", offset_hex),
+        Instruction::ViewLocation => format!("{}  view_location", offset_hex),
+        Instruction::ProjectElement => format!("{}  project_element", offset_hex),
+        Instruction::ClearLocal(index) => format!("{}  clear_local {}", offset_hex, index),
+        Instruction::ScopedView => format!("{}  scoped_view", offset_hex),
     }
 }
 
@@ -324,8 +329,8 @@ fn hex_offset(offset: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::disassemble_module;
-    use p7::bytecode::Module;
     use p7::bytecode::builder::ByteCodeBuilder;
+    use p7::bytecode::{Instruction, Module};
 
     #[test]
     fn disassembles_basic_instructions() {
@@ -376,6 +381,11 @@ mod tests {
         builder.location_alloc();
         builder.copy_value();
         builder.swap();
+        builder.view_load();
+        builder.view_location();
+        builder.add_instruction(Instruction::ProjectElement);
+        builder.add_instruction(Instruction::ClearLocal(0));
+        builder.add_instruction(Instruction::ScopedView);
         builder.ret();
         let mut module = p7::compile("fn run() {}".into()).unwrap();
         module.instructions = builder.get_bytecode();
@@ -393,7 +403,12 @@ mod tests {
             "000020  location_alloc",
             "000021  copy_value",
             "000022  swap",
-            "000023  ret",
+            "000023  view_load",
+            "000024  view_location",
+            "000025  project_element",
+            "000026  clear_local 0",
+            "00002b  scoped_view",
+            "00002c  ret",
         ] {
             assert!(output.contains(instruction), "{output}");
         }

@@ -37,12 +37,15 @@ impl Generator {
         return_type: &Type,
         pos: Option<SourcePos>,
     ) -> SaResult<()> {
-        if self.type_contains_ref(block_type) {
+        if self.type_contains_ref(block_type) || self.type_contains_ref(return_type) {
             return Err(SemanticError::Other(
                 "Cannot return a value containing a non-escapable borrowed view".into(),
             ));
         }
         self.emit_value_copy(block_type);
+        if self.emit_capability_conversion(block_type, return_type) {
+            return Ok(());
+        }
         if block_type == return_type {
             return Ok(());
         }
@@ -82,6 +85,7 @@ impl Generator {
             && !matches!(block_type, Type::Nullable(_))
             && self.types_compatible(block_type, inner)
         {
+            self.emit_capability_conversion(block_type, inner);
             self.builder.wrap_nullable();
             return Ok(());
         }
@@ -290,10 +294,12 @@ impl Generator {
         // Extract the element type from the array receiver
         let element_type = match object_ty {
             Type::Array(inner) => inner.as_ref().clone(),
-            Type::Reference(inner) | Type::RefMut(inner) => match inner.as_ref() {
-                Type::Array(elem) => elem.as_ref().clone(),
-                _ => Type::Primitive(PrimitiveType::Unit),
-            },
+            Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
+                match inner.as_ref() {
+                    Type::Array(elem) => elem.as_ref().clone(),
+                    _ => Type::Primitive(PrimitiveType::Unit),
+                }
+            }
             Type::BoxType(inner) => match inner.as_ref() {
                 Type::Array(elem) => elem.as_ref().clone(),
                 _ => Type::Primitive(PrimitiveType::Unit),
@@ -397,10 +403,24 @@ impl Generator {
         };
 
         // If the receiver is a box but the method expects a non-box self, deref first.
+        if matches!(params.first(), Some(Type::BoxType(_) | Type::RefMut(_)))
+            && matches!(object_ty, Type::Reference(_))
+        {
+            return Err(SemanticError::Other(
+                "Cannot mutate a collection through a read-only view".into(),
+            ));
+        }
         if let (Type::BoxType(_), Some(expected_self)) = (object_ty, params.first())
             && !matches!(expected_self, Type::BoxType(_))
         {
             self.builder.box_deref();
+        }
+        if matches!(
+            object_ty,
+            Type::Reference(_) | Type::RefMut(_) | Type::RetainedReference(_)
+        ) && !matches!(params.first(), Some(Type::BoxType(_)))
+        {
+            self.builder.view_load();
         }
 
         // Use shared argument processing logic
@@ -435,10 +455,12 @@ impl Generator {
             // Extract the actual array type from object_ty
             match object_ty {
                 Type::Array(_) => object_ty.clone(),
-                Type::Reference(inner) | Type::RefMut(inner) => match inner.as_ref() {
-                    Type::Array(_) => inner.as_ref().clone(),
-                    _ => return_type,
-                },
+                Type::Reference(inner) | Type::RefMut(inner) | Type::RetainedReference(inner) => {
+                    match inner.as_ref() {
+                        Type::Array(_) => inner.as_ref().clone(),
+                        _ => return_type,
+                    }
+                }
                 Type::BoxType(inner) => match inner.as_ref() {
                     Type::Array(_) => inner.as_ref().clone(),
                     _ => return_type,
@@ -464,10 +486,20 @@ impl Generator {
         call_col: usize,
     ) -> SaResult<Type> {
         // If the receiver is a box, deref for non-mutating methods
-        let is_box = matches!(object_ty, Type::BoxType(_));
+        let is_box = matches!(
+            object_ty,
+            Type::BoxType(_) | Type::Reference(_) | Type::RefMut(_) | Type::RetainedReference(_)
+        );
         let needs_deref = is_box && !matches!(field.name.as_str(), "set" | "remove");
+        if matches!(object_ty, Type::Reference(_))
+            && matches!(field.name.as_str(), "set" | "remove")
+        {
+            return Err(SemanticError::Other(
+                "Cannot mutate a map through a read-only view".into(),
+            ));
+        }
         if needs_deref {
-            self.builder.box_deref();
+            self.builder.view_load();
         }
 
         let (intrinsic_name, return_type): (&str, Type) = match field.name.as_str() {
@@ -655,7 +687,7 @@ impl Generator {
                     name: name.name.to_string(),
                     pos: name.pos(),
                 })?;
-            self.builder.stvar(var_id);
+            self.builder.initvar(var_id);
         } else {
             // No name binding, pop the value
             self.builder.pop();

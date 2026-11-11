@@ -100,26 +100,12 @@ pub(crate) fn hashmap_set(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match box_ref {
-        Data::BoxRef {
-            idx: box_idx,
-            generation,
-        } => {
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-            match boxed_data {
-                Data::Map(map) => {
-                    std::rc::Rc::make_mut(map).insert(key, value)?;
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "hashmap.set: boxed value must be a map".to_string(),
-                )),
-            }
-        }
+    ctx.mutate_location(box_ref, |contents| match contents {
+        Data::Map(map) => std::rc::Rc::make_mut(map).insert(key, value),
         _ => Err(RuntimeError::Other(
-            "hashmap.set: first argument must be a box reference".to_string(),
+            "hashmap.set: expected a map location".into(),
         )),
-    }
+    })
 }
 
 pub(crate) fn hashmap_remove(ctx: &mut Context) -> ContextResult<()> {
@@ -134,29 +120,16 @@ pub(crate) fn hashmap_remove(ctx: &mut Context) -> ContextResult<()> {
         .pop()
         .ok_or(RuntimeError::StackUnderflow)?;
 
-    match box_ref {
-        Data::BoxRef {
-            idx: box_idx,
-            generation,
-        } => {
-            let boxed_data = ctx.box_heap.get_mut(box_idx, generation)?;
-            match boxed_data {
-                Data::Map(map) => {
-                    match std::rc::Rc::make_mut(map).remove(&key)? {
-                        Some(v) => ctx.stack_frame_mut()?.stack.push(Data::some(v)),
-                        None => ctx.stack_frame_mut()?.stack.push(Data::Null),
-                    }
-                    Ok(())
-                }
-                _ => Err(RuntimeError::Other(
-                    "hashmap.remove: boxed value must be a map".to_string(),
-                )),
-            }
-        }
+    let value = ctx.mutate_location(box_ref, |contents| match contents {
+        Data::Map(map) => std::rc::Rc::make_mut(map).remove(&key),
         _ => Err(RuntimeError::Other(
-            "hashmap.remove: first argument must be a box reference".to_string(),
+            "hashmap.remove: expected a map location".into(),
         )),
-    }
+    })?;
+    ctx.stack_frame_mut()?
+        .stack
+        .push(value.map(Data::some).unwrap_or(Data::Null));
+    Ok(())
 }
 
 pub(crate) fn hashmap_contains_key(ctx: &mut Context) -> ContextResult<()> {

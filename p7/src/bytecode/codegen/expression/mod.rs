@@ -49,7 +49,10 @@ impl Generator {
     fn extract_struct_type_id(&self, ty: &Type, field: &Identifier) -> SaResult<u32> {
         match ty {
             Type::Struct(type_id) => Ok(*type_id),
-            Type::BoxType(inner) | Type::Reference(inner) | Type::RefMut(inner) => {
+            Type::BoxType(inner)
+            | Type::Reference(inner)
+            | Type::RefMut(inner)
+            | Type::RetainedReference(inner) => {
                 if let Type::Struct(type_id) = **inner {
                     Ok(type_id)
                 } else {
@@ -132,6 +135,7 @@ impl Generator {
             Expression::Unary { operator, right } => self.generate_unary(operator, *right),
             Expression::Ref(expr) => self.generate_ref(*expr),
             Expression::RefMut(expr) => self.generate_refmut(*expr),
+            Expression::AddressOf(expr) => self.generate_address_of(*expr),
             Expression::Binary {
                 left,
                 operator,
@@ -151,7 +155,9 @@ impl Generator {
                 else_arms,
             } => self.generate_try(*try_block, else_arms),
             Expression::Match { scrutinee, arms } => self.generate_match(*scrutinee, arms),
-            Expression::BlockValue(expression) => self.generate_expression(*expression),
+            Expression::BlockValue(expression) => {
+                self.generate_expression_with_expected_type(*expression, None)
+            }
             Expression::Cast {
                 expression,
                 target_type,
@@ -371,13 +377,19 @@ impl Generator {
                     // ineligible target (function-typed expected type,
                     // multi-method proto, signature mismatch, etc.).
                 }
+                let source = other.clone();
                 let actual_ty = self.generate_expression(other)?;
+                self.check_exposed_move(&source, &actual_ty)?;
                 self.emit_value_copy(&actual_ty);
                 if let Some(expected_ty) = expected_type {
+                    if self.emit_capability_conversion(&actual_ty, expected_ty) {
+                        return Ok(expected_ty.clone());
+                    }
                     if let Type::Nullable(inner) = expected_ty
                         && !matches!(actual_ty, Type::Nullable(_))
                         && self.types_compatible(&actual_ty, inner)
                     {
+                        self.emit_capability_conversion(&actual_ty, inner);
                         // Implicit `T -> ?T` widening at checking/expected-type sites.
                         self.builder.wrap_nullable();
                         return Ok(expected_ty.clone());
