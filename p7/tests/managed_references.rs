@@ -356,6 +356,110 @@ fn unowned_foreign_cells_cannot_be_promoted_to_safe_references() {
 }
 
 #[test]
+fn nested_protocol_callbacks_capture_owned_values_not_synthetic_receivers() {
+    p7::compile(
+        "@foreign(dispatcher=\"host.invoke\", type_tag=\"Host\")
+         proto Host { fn with_body(refmut self, body: box<Action>); }
+         @foreign(dispatcher=\"action.invoke\", type_tag=\"Action\")
+         proto Action { fn invoke(self: &Self); }
+         struct Screen(pub count: int) {
+             fn render(self: &Self, host: box<Host>) {
+                 host.with_body(() => { host.with_body(() => { self.count += 1; }); });
+             }
+         }"
+        .into(),
+    )
+    .expect("nested foreign SAM captures are retainable");
+
+    for receiver in ["ref self", "refmut self", "self: &Self"] {
+        let source = format!(
+            "proto Action {{ fn invoke({receiver}); }}
+             proto Factory {{ fn make(ref self) -> box<Action>; }}
+             proto Counter {{ fn add(refmut self); }}
+             struct[Counter] Host(pub count: &int) {{
+                 fn add(refmut self) {{ *self.count += 10; }}
+             }}
+             struct Screen(pub count: int) {{
+                 fn factory(self: &Self, host: box<Counter>) -> box<Factory> {{
+                     () => (() => {{ host.add(); self.count += 1; }})
+                 }}
+             }}
+             fn make() -> (box<Factory>, &Screen, &int) {{
+                 let screen = &Screen(0);
+                 let count = &0;
+                 (screen.factory(box(Host(count))), screen, count)
+             }}
+             fn nested(factory: box<Factory>) -> box<Action> {{ factory.make() }}
+             fn run(action: box<Action>) {{ action.invoke(); }}
+             fn read(screen: &Screen, count: &int) -> int {{ screen.count + *count }}"
+        );
+        let mut context = context(&source);
+        let Data::Tuple(values) = call(&mut context, "make", vec![]).unwrap() else {
+            panic!("expected tuple");
+        };
+        let action = call(&mut context, "nested", vec![values[0].clone()]).unwrap();
+        let root = context.add_external_root(action.clone());
+        context.collect_garbage().unwrap();
+        call(&mut context, "run", vec![action]);
+        assert_eq!(
+            call(
+                &mut context,
+                "read",
+                vec![values[1].clone(), values[2].clone()]
+            ),
+            Some(Data::Int(11)),
+            "{receiver}"
+        );
+        context.remove_external_root(root);
+        context.collect_garbage().unwrap();
+        assert_eq!(context.box_heap.live_count(), 0, "{receiver}");
+    }
+}
+
+#[test]
+fn nested_ordinary_callbacks_keep_owned_sam_captures() {
+    let mut context = context(
+        "proto Factory { fn make(ref self) -> fn() -> int; }
+         fn make() -> box<Factory> {
+             let count = &1;
+             () => (() => { *count += 1; *count })
+         }
+         fn nested(factory: box<Factory>) -> fn() -> int { factory.make() }
+         fn run(action: fn() -> int) -> int { action() }",
+    );
+    let factory = call(&mut context, "make", vec![]).unwrap();
+    let action = call(&mut context, "nested", vec![factory]).unwrap();
+    let root = context.add_external_root(action.clone());
+    context.collect_garbage().unwrap();
+    assert_eq!(
+        call(&mut context, "run", vec![action.clone()]),
+        Some(Data::Int(2))
+    );
+    assert_eq!(call(&mut context, "run", vec![action]), Some(Data::Int(3)));
+    context.remove_external_root(root);
+    context.collect_garbage().unwrap();
+    assert_eq!(context.box_heap.live_count(), 0);
+}
+
+#[test]
+fn nested_protocol_callbacks_still_reject_borrowed_captures() {
+    for view in ["ref<int>", "refmut<int>", "(int, ref<int>)"] {
+        let source = format!(
+            "proto Action {{ fn invoke(self: &Self); }}
+             proto Factory {{ fn make(ref self) -> box<Action>; }}
+             fn invalid(view: {view}) -> box<Factory> {{
+                 () => (() => {{ let copy = view; }})
+             }}"
+        );
+        let error = p7::compile(source).unwrap_err();
+        assert!(
+            error.to_string().contains("non-escapable borrowed view"),
+            "{view}: {error}"
+        );
+    }
+}
+
+#[test]
 fn protocol_closure_captures_preserve_copy_and_retained_capabilities() {
     let mut context = context(
         "proto Action { fn invoke(ref self) -> int; }

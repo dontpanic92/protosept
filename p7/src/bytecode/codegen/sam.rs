@@ -5,8 +5,8 @@
 //! matches the closure (ignoring the leading `self: ref<F>` parameter),
 //! the closure elaborates to an anonymous `struct[F]` with the closure's
 //! free variables as fields, and an `impl` method whose body is the
-//! closure body. Free-variable references inside the body are rewritten
-//! to `self.field` accesses.
+//! closure body. Copy-capable captures are loaded into local bindings
+//! so nested closures capture their values, not the borrowed SAM receiver.
 //!
 //! This keeps the language ABI-blind: the synthesized struct is an
 //! ordinary user struct that lists `F` in its conformance bracket, and
@@ -21,15 +21,13 @@
 //!   signature (after self), with `types_compatible` semantics.
 //! - The body's value type must be compatible with the method's declared
 //!   return type (using existing checking-context coercions).
-//! - The closure body must not declare its own proto-conforming struct,
-//!   nested SAM closures, or otherwise rely on capture rebinding inside
-//!   inner closures (existing `Closure` capture rules still apply for
-//!   nested ordinary closures, but free-var name shadowing by inner
-//!   parameters/lets is not supported).
+//! - The closure body must not declare its own proto-conforming struct
+//!   or rely on capture rebinding inside inner closures. Free-var name
+//!   shadowing by inner parameters/lets is not supported.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expression, Identifier, Parameter};
+use crate::ast::{Expression, Identifier, Parameter, Statement};
 use crate::bytecode::Instruction;
 use crate::errors::SemanticError;
 use crate::intern::InternedString;
@@ -249,17 +247,58 @@ impl Generator {
         let saved_loop_ctx = std::mem::take(&mut self.loop_context_stack);
 
         self.local_scope = Some(LocalSymbolScope::new(method_param_vars.clone()));
+        self.local_scope.as_mut().unwrap().push_scope();
         self.current_self_type = Some(Type::Struct(struct_type_id));
 
-        // Rewrite captures in body to access them as `self.field`.
-        let capture_names: HashSet<InternedString> =
-            free_vars.iter().map(|(n, _, _)| n.clone()).collect();
-        let rewritten_body = rewrite_captures(body, &capture_names);
+        let mut capture_values = HashMap::new();
+        let mut body_statements = Vec::new();
+        for (index, (name, ty, _)) in free_vars.iter().enumerate() {
+            let field = Expression::FieldAccess {
+                object: Box::new(Expression::Identifier(Identifier {
+                    name: "self".into(),
+                    line: 0,
+                    col: 0,
+                })),
+                field: Identifier {
+                    name: name.clone(),
+                    line: 0,
+                    col: 0,
+                },
+            };
+            let value = if ty.is_copy_treated(&self.symbol_table) {
+                // Capturing `self.field` inside another closure would capture
+                // the synthetic borrowed receiver rather than the owned value.
+                let alias = Identifier {
+                    name: format!("__sam_capture_{counter}_{index}").into(),
+                    line: 0,
+                    col: 0,
+                };
+                body_statements.push(Statement::Let {
+                    is_pub: false,
+                    is_mutable: false,
+                    identifier: alias.clone(),
+                    type_annotation: None,
+                    expression: field,
+                });
+                Expression::Identifier(alias)
+            } else {
+                field
+            };
+            capture_values.insert(name.clone(), value);
+        }
+        let rewritten_body = rewrite_captures(body, &capture_values);
 
         self.enclosing_return_types
             .push(method_return_resolved.clone());
-        let body_codegen_result = self
-            .generate_expression_with_expected_type(rewritten_body, Some(&method_return_resolved));
+        let body_codegen_result = (|| {
+            for statement in body_statements {
+                self.generate_statement(statement)?;
+            }
+            self.generate_expression_with_expected_type(
+                rewritten_body,
+                Some(&method_return_resolved),
+            )
+        })();
         self.enclosing_return_types.pop();
 
         // Always restore state, even on body codegen error, before
@@ -478,25 +517,20 @@ fn collect_identifiers_rec(expr: &Expression, names: &mut Vec<InternedString>) {
 }
 
 /// Rewrite every expression-position `Identifier(name)` whose `name` is
-/// in `captures` to `self.name`. Recurses through composite expressions
+/// in `captures` to its capture binding. Recurses through composite expressions
 /// and statements. Note: this is a deliberately simple structural
 /// rewrite — name shadowing introduced inside the body (e.g. via inner
 /// `let` or nested closure parameters) is not honored, so SAM-coerced
 /// closures must not rebind capture names. Matches the v1 restriction
 /// documented in the module preamble.
-fn rewrite_captures(expr: Expression, captures: &HashSet<InternedString>) -> Expression {
+fn rewrite_captures(
+    expr: Expression,
+    captures: &HashMap<InternedString, Expression>,
+) -> Expression {
     match expr {
         Expression::Identifier(id) => {
-            if captures.contains(&id.name) {
-                let self_id = Identifier {
-                    name: InternedString::from("self"),
-                    line: id.line,
-                    col: id.col,
-                };
-                Expression::FieldAccess {
-                    object: Box::new(Expression::Identifier(self_id)),
-                    field: id,
-                }
+            if let Some(value) = captures.get(&id.name) {
+                value.clone()
             } else {
                 Expression::Identifier(id)
             }
@@ -685,7 +719,7 @@ fn rewrite_captures(expr: Expression, captures: &HashSet<InternedString>) -> Exp
 
 fn rewrite_captures_stmt(
     stmt: crate::ast::Statement,
-    captures: &HashSet<InternedString>,
+    captures: &HashMap<InternedString, Expression>,
 ) -> crate::ast::Statement {
     use crate::ast::Statement;
     match stmt {

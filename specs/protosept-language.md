@@ -2374,6 +2374,10 @@ All captures in v1 use **by-value** semantics. When a closure captures a binding
 - Under the managed-reference contract (§7.5), capturing an `&T` copies
   the reference and retains its owner; it does not copy the referent or permit
   capture of a nested borrowed view.
+- Nested protocol (SAM) and ordinary closures may copy retained references and
+  owned box handles from an enclosing SAM closure. They capture those values,
+  not the enclosing closure's synthetic borrowed method receiver. Genuine
+  `ref<T>` / `refmut<T>` captures remain forbidden at every nesting level.
 
 **Implicit capture set:**
 
