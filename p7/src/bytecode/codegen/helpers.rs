@@ -42,6 +42,7 @@ impl Generator {
                 "Cannot return a value containing a non-escapable borrowed view".into(),
             ));
         }
+        self.emit_value_copy(block_type);
         if block_type == return_type {
             return Ok(());
         }
@@ -644,6 +645,7 @@ impl Generator {
         value_type: Type,
     ) -> SaResult<()> {
         if let Some(name) = pattern_name {
+            self.emit_value_copy(&value_type);
             let var_id = self
                 .local_scope
                 .as_mut()

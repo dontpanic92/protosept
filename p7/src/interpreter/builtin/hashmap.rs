@@ -210,7 +210,12 @@ pub(crate) fn hashmap_values(ctx: &mut Context) -> ContextResult<()> {
 
     match map_val {
         Data::Map(map) => {
-            ctx.stack_frame_mut()?.stack.push(Data::array(map.values()));
+            let values = map
+                .values()
+                .into_iter()
+                .map(|value| ctx.copy_value(value))
+                .collect::<ContextResult<Vec<_>>>()?;
+            ctx.stack_frame_mut()?.stack.push(Data::array(values));
             Ok(())
         }
         _ => Err(RuntimeError::Other(

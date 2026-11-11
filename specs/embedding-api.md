@@ -88,9 +88,10 @@ cells alive, and traversal is cycle-safe across struct and box edges.
 
 The internal location foundation uses stable generational managed-cell handles
 and owner-relative fixed-field projections. Its bytecode opcodes are appended
-at 57-64; previous opcode encodings and serialized semantic-type discriminants
-are unchanged. Existing modules remain readable by the updated runtime, but an
-older runtime cannot execute location instructions. No native C ABI value kind
+at 57-66, including aggregate value-copy support; previous opcode encodings and
+serialized semantic-type discriminants are unchanged. Existing modules remain
+readable by the updated runtime; recompile them to emit value-copy instructions.
+An older runtime cannot execute the new instructions. No native C ABI value kind
 or ABI version is added: source-level retained references and native reference
 transport are not yet enabled.
 

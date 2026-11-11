@@ -183,7 +183,11 @@ pub(crate) fn array_slice(ctx: &mut Context) -> ContextResult<()> {
             let sliced_elements = if clamped_start >= clamped_end {
                 Vec::new()
             } else {
-                elements[clamped_start..clamped_end].to_vec()
+                elements[clamped_start..clamped_end]
+                    .iter()
+                    .cloned()
+                    .map(|element| ctx.copy_value(element))
+                    .collect::<ContextResult<Vec<_>>>()?
             };
 
             ctx.stack_frame_mut()?
@@ -648,7 +652,7 @@ pub(crate) fn array_index_of(ctx: &mut Context) -> ContextResult<()> {
         Data::Array(elements) => {
             let mut found = -1i64;
             for (i, e) in elements.iter().enumerate() {
-                if *e == elem {
+                if ctx.values_equal(e, &elem)? {
                     found = i as i64;
                     break;
                 }
@@ -742,7 +746,7 @@ pub(crate) fn array_filter(ctx: &mut Context) -> ContextResult<()> {
             for elem in elements.iter() {
                 let result = ctx.call_closure(&closure, vec![elem.clone()])?;
                 if result == Data::Int(1) {
-                    results.push(elem.clone());
+                    results.push(ctx.copy_value(elem.clone())?);
                 }
             }
             ctx.stack_frame_mut()?.stack.push(Data::array(results));

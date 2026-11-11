@@ -310,6 +310,11 @@ pub enum Instruction {
     /// Start a fresh binding, unlike replacement of an existing exposed slot.
     #[brw(magic = 64u8)]
     Initvar(u32),
+    /// Copy aggregate value storage without copying reference owners.
+    #[brw(magic = 65u8)]
+    CopyValue,
+    #[brw(magic = 66u8)]
+    Swap,
 }
 
 pub fn disassemble(instructions: &[u8]) -> Vec<Instruction> {

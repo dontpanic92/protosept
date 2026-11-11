@@ -396,4 +396,52 @@ mod tests {
         context.collect_garbage().unwrap();
         assert_eq!(context.box_heap.live_count(), 0);
     }
+
+    #[test]
+    fn copying_addressed_values_isolates_storage_and_preserves_owned_handles() {
+        let mut context = Context::new();
+        let shared = context.allocate_location(Data::Int(2));
+        context.heap.push(Struct {
+            fields: vec![Data::Int(1), reference(shared)],
+        });
+        let owner = context.allocate_location(Data::StructRef(0));
+        let field = context.project_location(owner.clone(), 0).unwrap();
+        let source_root = context.add_external_root(reference(field.clone()));
+        let value = context.read_location(&owner).unwrap().clone();
+        let copied = context.copy_value(value).unwrap();
+        let Data::StructRef(index) = copied else {
+            panic!("expected copied struct");
+        };
+        context.heap[index as usize].fields[0] = Data::Int(7);
+        assert_eq!(context.read_location(&field).unwrap(), &Data::Int(1));
+        assert_eq!(
+            context.heap[index as usize].fields[1],
+            context.heap[0].fields[1]
+        );
+        let copy_root = context.add_external_root(copied);
+        context.remove_external_root(source_root);
+        context.collect_garbage().unwrap();
+        assert_eq!(context.box_heap.live_count(), 1);
+        context.remove_external_root(copy_root);
+        context.collect_garbage().unwrap();
+        assert_eq!(context.box_heap.live_count(), 0);
+    }
+
+    #[test]
+    fn value_copy_and_collection_equality_terminate_on_struct_cycles() {
+        let mut context = Context::new();
+        context.heap.push(Struct {
+            fields: vec![Data::StructRef(0), Data::Int(1)],
+        });
+        let original = Data::StructRef(0);
+        let copy = context.copy_value(original.clone()).unwrap();
+        let Data::StructRef(index) = copy else {
+            panic!("expected copied struct");
+        };
+        assert_ne!(index, 0);
+        assert_eq!(context.heap[index as usize].fields[0], copy);
+        assert!(context.values_equal(&original, &copy).unwrap());
+        context.heap[index as usize].fields[1] = Data::Int(2);
+        assert!(!context.values_equal(&original, &copy).unwrap());
+    }
 }

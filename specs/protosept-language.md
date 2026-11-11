@@ -1275,10 +1275,13 @@ Listing `Copy` in a struct/enum conformance when the structural-copyable require
 **Implementation note (v1).** `Copy` is declared in the bundled `builtin`
 package as a **marker proto with no methods** (`pub proto Copy {}`) rather than
 with the default `copy()` method shown above — protos do not carry default
-method bodies in v1. Opting in (`struct[Copy] Rect(...)`) is what flips
-`is_copy_treated`, and explicit copying is spelled `copy(x)` (§6.4) or
-`structural_copy(x)` (§6.2). The conformance travels with the type across
-module imports.
+method bodies in v1. Opting in (`struct[Copy] Rect(...)`) enables implicit
+value-flow copies with independent aggregate storage, including nested value
+collections; box/reference fields keep their shared owner identity. The
+conformance travels with the type across module imports. This does not change
+the current compiler's move defaults: arrays and maps remain move-treated.
+The explicit `copy(x)` (§6.4) and `structural_copy(x)` (§6.2) operations describe
+the contract but are not yet provided as builtins.
 
 ### 6.4 Explicit copying: `copy(x)`
 

@@ -171,10 +171,12 @@ impl Generator {
             expected.clone()
         } else {
             // Generate code for all elements and check they have the same type
-            let first_expr_type = self.generate_expression(elements[0].clone())?;
+            let first_expr_type =
+                self.generate_expression_with_expected_type(elements[0].clone(), None)?;
 
             for element in &elements[1..] {
-                let expr_type = self.generate_expression(element.clone())?;
+                let expr_type =
+                    self.generate_expression_with_expected_type(element.clone(), None)?;
                 if expr_type != first_expr_type {
                     return Err(SemanticError::TypeMismatch {
                         lhs: self.type_to_string(&first_expr_type),
@@ -219,7 +221,7 @@ impl Generator {
 
         let mut element_types = Vec::new();
         for element in &elements {
-            let ty = self.generate_expression(element.clone())?;
+            let ty = self.generate_expression_with_expected_type(element.clone(), None)?;
             element_types.push(ty);
         }
 
@@ -246,8 +248,10 @@ impl Generator {
         }
 
         // Generate code for all key-value pairs and check types are consistent
-        let first_key_type = self.generate_expression(pairs[0].0.clone())?;
-        let first_val_type = self.generate_expression(pairs[0].1.clone())?;
+        let first_key_type =
+            self.generate_expression_with_expected_type(pairs[0].0.clone(), None)?;
+        let first_val_type =
+            self.generate_expression_with_expected_type(pairs[0].1.clone(), None)?;
         if self.type_contains_ref(&first_key_type) || self.type_contains_ref(&first_val_type) {
             return Err(SemanticError::Other(
                 "HashMap cannot contain a non-escapable borrowed view".into(),
@@ -255,7 +259,7 @@ impl Generator {
         }
 
         for (key_expr, val_expr) in &pairs[1..] {
-            let key_type = self.generate_expression(key_expr.clone())?;
+            let key_type = self.generate_expression_with_expected_type(key_expr.clone(), None)?;
             if key_type != first_key_type {
                 return Err(SemanticError::TypeMismatch {
                     lhs: self.type_to_string(&first_key_type),
@@ -263,7 +267,7 @@ impl Generator {
                     pos: self.make_pos(line, col),
                 });
             }
-            let val_type = self.generate_expression(val_expr.clone())?;
+            let val_type = self.generate_expression_with_expected_type(val_expr.clone(), None)?;
             if val_type != first_val_type {
                 return Err(SemanticError::TypeMismatch {
                     lhs: self.type_to_string(&first_val_type),
@@ -484,6 +488,7 @@ impl Generator {
                 "Closure cannot return a non-escapable borrowed view".into(),
             ));
         }
+        self.emit_value_copy(&body_type);
         self.builder.ret();
 
         self.local_scope = saved_scope;
@@ -494,7 +499,7 @@ impl Generator {
             .patch_jump_address(jump_placeholder, after_body);
 
         // Push captured values onto the stack (in order)
-        for (name, _ty, is_param) in &free_vars {
+        for (name, ty, is_param) in &free_vars {
             if let Some(scope) = &self.local_scope {
                 if *is_param {
                     if let Some(param_id) = scope.find_param(name) {
@@ -505,6 +510,7 @@ impl Generator {
                         self.builder.ldvar(var_id);
                     }
                 }
+                self.emit_value_copy(ty);
             }
         }
 

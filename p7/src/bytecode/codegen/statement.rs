@@ -272,6 +272,7 @@ impl Generator {
                         // Dup for all but nothing extra needed
                         self.builder.dup();
                         self.builder.ldfield(field_idx as u32);
+                        self.emit_value_copy(&field_ty);
                         let var_id = self
                             .local_scope
                             .as_mut()
@@ -342,6 +343,7 @@ impl Generator {
                                 )?;
                                 self.builder.dup();
                                 self.builder.ldfield(field_idx as u32);
+                                self.emit_value_copy(&field_ty);
                                 let var_id = self
                                     .local_scope
                                     .as_mut()
@@ -408,6 +410,7 @@ impl Generator {
                                 self.builder.dup();
                                 self.builder.ldfield((field_idx + 1) as u32);
                                 let field_ty = field_types[field_idx].clone();
+                                self.emit_value_copy(&field_ty);
                                 let var_id = self
                                     .local_scope
                                     .as_mut()
@@ -469,6 +472,7 @@ impl Generator {
                         self.builder.ldi(idx as i64);
                         self.builder.call_host_function(tuple_index_id);
                         let elem_ty = element_types[idx].clone();
+                        self.emit_value_copy(&elem_ty);
                         let var_id = self
                             .local_scope
                             .as_mut()

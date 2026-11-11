@@ -312,6 +312,8 @@ fn format_instruction(entry: &InstEntry, module: &Module) -> String {
         Instruction::BoxToReference => format!("{}  box_to_reference", offset_hex),
         Instruction::LocationAlloc => format!("{}  location_alloc", offset_hex),
         Instruction::Initvar(index) => format!("{}  initvar {}", offset_hex, index),
+        Instruction::CopyValue => format!("{}  copy_value", offset_hex),
+        Instruction::Swap => format!("{}  swap", offset_hex),
     }
 }
 
@@ -372,6 +374,8 @@ mod tests {
         builder.location_store();
         builder.box_to_reference();
         builder.location_alloc();
+        builder.copy_value();
+        builder.swap();
         builder.ret();
         let mut module = p7::compile("fn run() {}".into()).unwrap();
         module.instructions = builder.get_bytecode();
@@ -387,7 +391,9 @@ mod tests {
             "00001e  location_store",
             "00001f  box_to_reference",
             "000020  location_alloc",
-            "000021  ret",
+            "000021  copy_value",
+            "000022  swap",
+            "000023  ret",
         ] {
             assert!(output.contains(instruction), "{output}");
         }

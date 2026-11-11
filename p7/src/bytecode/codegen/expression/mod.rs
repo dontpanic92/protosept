@@ -213,7 +213,55 @@ impl Generator {
         }
     }
 
-    /// Generate an expression with an expected type hint.
+    fn needs_value_copy(&self, ty: &Type) -> bool {
+        if !ty.is_copy_treated(&self.symbol_table) {
+            return false;
+        }
+        match ty {
+            Type::Struct(_) | Type::Enum(_) => true,
+            Type::Nullable(inner) => self.needs_value_copy(inner),
+            Type::Tuple(elements) => elements.iter().any(|ty| self.needs_value_copy(ty)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn emit_value_copy(&mut self, ty: &Type) {
+        if !self.needs_value_copy(ty) {
+            return;
+        }
+        match ty {
+            Type::Nullable(inner) => {
+                self.builder.dup();
+                self.builder.is_null();
+                let skip = self.builder.next_address();
+                self.builder.jif(0);
+                self.builder.force_unwrap();
+                self.emit_value_copy(inner);
+                self.builder.wrap_nullable();
+                let end = self.builder.next_address();
+                self.builder.patch_jump_address(skip, end);
+            }
+            Type::Tuple(elements) => {
+                // Borrowed tuple members are raw views until place lowering
+                // migrates them; copy each value member without cloning a view.
+                let index = self.add_string_constant("tuple.index");
+                for (offset, element) in elements.iter().enumerate() {
+                    self.builder.dup();
+                    self.builder.ldi(offset as i64);
+                    self.builder.call_host_function(index);
+                    self.emit_value_copy(element);
+                    self.builder.swap();
+                }
+                self.builder.pop();
+                self.builder.ldi(elements.len() as i64);
+                let new_tuple = self.add_string_constant("tuple.new");
+                self.builder.call_host_function(new_tuple);
+            }
+            _ => self.builder.copy_value(),
+        }
+    }
+
+    /// Generate a value at a transfer boundary, with an expected type hint.
     /// This is used to infer types for empty array literals and null literals,
     /// and to drive checking-context coercions such as `T -> ?T` widening.
     pub(super) fn generate_expression_with_expected_type(
@@ -324,6 +372,7 @@ impl Generator {
                     // multi-method proto, signature mismatch, etc.).
                 }
                 let actual_ty = self.generate_expression(other)?;
+                self.emit_value_copy(&actual_ty);
                 if let Some(expected_ty) = expected_type {
                     if let Type::Nullable(inner) = expected_ty
                         && !matches!(actual_ty, Type::Nullable(_))

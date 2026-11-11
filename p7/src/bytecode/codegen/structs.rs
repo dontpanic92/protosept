@@ -126,7 +126,7 @@ impl Generator {
         }
 
         // Generate base expression and store in a temporary variable
-        let base_ty = self.generate_expression(base)?;
+        let base_ty = self.generate_expression_with_expected_type(base, None)?;
         let base_var = self
             .local_scope
             .as_mut()
@@ -151,6 +151,7 @@ impl Generator {
                 // Load from base struct
                 self.builder.ldvar(base_var);
                 self.builder.ldfield(field_idx as u32);
+                self.emit_value_copy(field_type);
             }
         }
 

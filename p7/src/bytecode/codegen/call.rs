@@ -2542,7 +2542,7 @@ impl Generator {
             )));
         }
 
-        let inner_ty = self.generate_expression(expr.clone())?;
+        let inner_ty = self.generate_expression_with_expected_type(expr.clone(), None)?;
         if self.type_contains_ref(&inner_ty) {
             return Err(SemanticError::Other(
                 "Cannot store a non-escapable borrowed view in box".into(),

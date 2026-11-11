@@ -617,6 +617,133 @@ macro_rules! comparison_op {
     };
 }
 
+impl super::Context {
+    pub(crate) fn values_equal(&self, left: &Data, right: &Data) -> ContextResult<bool> {
+        let mut pending = vec![(left, right)];
+        let mut structs = std::collections::HashSet::new();
+        while let Some((left, right)) = pending.pop() {
+            match (left, right) {
+                (Data::StructRef(left), Data::StructRef(right)) => {
+                    if !structs.insert((*left, *right)) {
+                        continue;
+                    }
+                    let left = self.heap.get(*left as usize).ok_or_else(|| {
+                        RuntimeError::Other(
+                            "Invalid struct reference during value comparison".into(),
+                        )
+                    })?;
+                    let right = self.heap.get(*right as usize).ok_or_else(|| {
+                        RuntimeError::Other(
+                            "Invalid struct reference during value comparison".into(),
+                        )
+                    })?;
+                    if left.fields.len() != right.fields.len() {
+                        return Ok(false);
+                    }
+                    pending.extend(left.fields.iter().zip(&right.fields));
+                }
+                (Data::Array(left), Data::Array(right))
+                | (Data::Tuple(left), Data::Tuple(right)) => {
+                    if left.len() != right.len() {
+                        return Ok(false);
+                    }
+                    pending.extend(left.iter().zip(right.iter()));
+                }
+                (Data::Map(left), Data::Map(right)) => {
+                    if left.len() != right.len() {
+                        return Ok(false);
+                    }
+                    for entry in left.entries() {
+                        let Some(value) = right.get(&entry.key)? else {
+                            return Ok(false);
+                        };
+                        pending.push((&entry.value, value));
+                    }
+                }
+                (Data::Some(left), Data::Some(right)) => pending.push((left, right)),
+                (
+                    Data::ManagedReference { location: left, .. },
+                    Data::ManagedReference {
+                        location: right, ..
+                    },
+                ) => {
+                    if left != right {
+                        return Ok(false);
+                    }
+                }
+                _ if left == right => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn copy_value(&mut self, value: Data) -> ContextResult<Data> {
+        self.copy_value_graph(value, &mut std::collections::HashMap::new())
+    }
+
+    fn copy_value_graph(
+        &mut self,
+        value: Data,
+        structs: &mut std::collections::HashMap<u32, u32>,
+    ) -> ContextResult<Data> {
+        match value {
+            Data::StructRef(index) => {
+                if let Some(copy) = structs.get(&index) {
+                    return Ok(Data::StructRef(*copy));
+                }
+                let fields = self
+                    .heap
+                    .get(index as usize)
+                    .ok_or_else(|| {
+                        RuntimeError::Other("Invalid struct reference during value copy".into())
+                    })?
+                    .fields
+                    .clone();
+                let copy = self.heap.len() as u32;
+                self.heap.push(Struct { fields: Vec::new() });
+                structs.insert(index, copy);
+                let fields = fields
+                    .into_iter()
+                    .map(|field| self.copy_value_graph(field, structs))
+                    .collect::<ContextResult<Vec<_>>>()?;
+                self.heap[copy as usize].fields = fields;
+                Ok(Data::StructRef(copy))
+            }
+            Data::Array(ref elements) | Data::Tuple(ref elements) => {
+                let is_tuple = matches!(value, Data::Tuple(_));
+                let elements = elements
+                    .iter()
+                    .cloned()
+                    .map(|element| self.copy_value_graph(element, structs))
+                    .collect::<ContextResult<Vec<_>>>()?;
+                Ok(if is_tuple {
+                    Data::tuple(elements)
+                } else {
+                    Data::array(elements)
+                })
+            }
+            Data::Map(map) => {
+                let pairs = map
+                    .entries()
+                    .into_iter()
+                    .map(|entry| {
+                        Ok((
+                            entry.key.clone(),
+                            self.copy_value_graph(entry.value.clone(), structs)?,
+                        ))
+                    })
+                    .collect::<ContextResult<Vec<_>>>()?;
+                Ok(Data::Map(Rc::new(RuntimeMap::from_pairs(pairs)?)))
+            }
+            Data::Some(inner) => Ok(Data::Some(Rc::new(
+                self.copy_value_graph(inner.as_ref().clone(), structs)?,
+            ))),
+            other => Ok(other),
+        }
+    }
+}
+
 pub struct StackFrame {
     pub params: Vec<Data>,
     pub locals: Vec<Data>,

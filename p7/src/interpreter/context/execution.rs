@@ -1130,6 +1130,15 @@ impl Context {
                         dispatch: None,
                     });
                 }
+                Instruction::CopyValue => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let value = self.copy_value(value)?;
+                    self.stack_frame_mut()?.stack.push(value);
+                }
+                Instruction::Swap => {
+                    let (first, second) = self.stack_frame_mut()?.pop2()?;
+                    self.stack_frame_mut()?.stack.extend([second, first]);
+                }
                 Instruction::BoxDeref => {
                     // Pop BoxRef from stack, load value from box, push value
                     let box_ref = self

@@ -85,6 +85,14 @@ impl ByteCodeBuilder {
         self.add_instruction(Instruction::Initvar(index));
     }
 
+    pub fn copy_value(&mut self) {
+        self.add_instruction(Instruction::CopyValue);
+    }
+
+    pub fn swap(&mut self) {
+        self.add_instruction(Instruction::Swap);
+    }
+
     /// Load a field from a struct value (by field index).
     pub fn ldfield(&mut self, field_index: u32) {
         self.add_instruction(Instruction::Ldfield(field_index));
