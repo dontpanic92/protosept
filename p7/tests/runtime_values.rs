@@ -1,4 +1,4 @@
-use p7::interpreter::context::{Context, Data};
+use p7::interpreter::context::{Context, Data, Struct};
 
 #[test]
 fn shared_array_mutation_preserves_value_semantics() {
@@ -112,4 +112,84 @@ fn shared_nullable_payloads_clone_shallowly_but_compare_by_value() {
     let inner = cloned.as_some().expect("nullable payload");
     let elements = inner.array_elements().expect("array payload");
     assert_eq!(elements, &[Data::string("value")]);
+}
+
+#[test]
+fn gc_collects_unreachable_struct_box_cycles() {
+    let mut ctx = Context::new();
+    let (idx, generation) = ctx.box_heap.alloc(Data::StructRef(0));
+    ctx.heap.push(Struct {
+        fields: vec![Data::BoxRef { idx, generation }, Data::StructRef(0)],
+    });
+    let root = ctx.add_external_root(Data::StructRef(0));
+
+    ctx.collect_garbage().expect("reachable cycle");
+    assert_eq!(ctx.box_heap.live_count(), 1);
+    ctx.remove_external_root(root);
+    ctx.collect_garbage().expect("unreachable cycle");
+    assert_eq!(ctx.box_heap.live_count(), 0);
+    assert_eq!(ctx.heap.len(), 1, "struct storage is not reclaimed");
+}
+
+#[test]
+fn gc_traces_borrowed_protocol_receivers_and_nested_roots() {
+    let mut ctx = Context::new();
+    let (idx, generation) = ctx.box_heap.alloc(Data::Int(42));
+    ctx.heap.push(Struct {
+        fields: vec![Data::BoxRef { idx, generation }],
+    });
+    let receiver = Data::ProtoRefRef {
+        ref_idx: 0,
+        generation: 0,
+        concrete_type_id: 0,
+        origin_module_idx: 0,
+    };
+    let root = ctx.add_external_root(Data::closure(
+        0,
+        0,
+        vec![Data::some(Data::tuple(vec![Data::map(vec![(
+            Data::string("receiver"),
+            Data::array(vec![receiver]),
+        )])]))],
+    ));
+
+    ctx.collect_garbage().expect("nested protocol receiver");
+    assert_eq!(ctx.box_heap.get(idx, generation).unwrap(), &Data::Int(42));
+    ctx.remove_external_root(root);
+    ctx.collect_garbage().expect("release graph");
+    assert_eq!(ctx.box_heap.live_count(), 0);
+}
+
+#[test]
+fn stale_reachable_handles_do_not_retain_recycled_cells() {
+    let mut ctx = Context::new();
+    let (idx, generation) = ctx.box_heap.alloc(Data::Int(1));
+    ctx.stack[0].stack.push(Data::BoxRef { idx, generation });
+    ctx.box_heap.free(idx);
+    let (reused_idx, _) = ctx.box_heap.alloc(Data::Int(2));
+    assert_eq!(idx, reused_idx);
+
+    ctx.collect_garbage().expect("stale root");
+    assert_eq!(ctx.box_heap.live_count(), 0);
+}
+
+#[test]
+fn gc_traces_all_suspended_frame_storage() {
+    let mut ctx = Context::new();
+    let mut handles = Vec::new();
+    for value in 0..3 {
+        let (idx, generation) = ctx.box_heap.alloc(Data::Int(value));
+        handles.push(Data::BoxRef { idx, generation });
+    }
+    ctx.stack[0].stack.push(handles[0].clone());
+    ctx.stack[0].locals.push(handles[1].clone());
+    ctx.stack[0].params.push(handles[2].clone());
+
+    ctx.collect_garbage().expect("suspended frame roots");
+    assert_eq!(ctx.box_heap.live_count(), 3);
+    ctx.stack[0].stack.clear();
+    ctx.stack[0].locals.clear();
+    ctx.stack[0].params.clear();
+    ctx.collect_garbage().expect("released frame roots");
+    assert_eq!(ctx.box_heap.live_count(), 0);
 }

@@ -526,30 +526,26 @@ These identifiers are recognized in the effect syntax `fn[effect1, effect2, ...]
 - Line comments: `// ...`
 - Block comments: `/* ... */`
 
-### 2.4 Syntactic Shorthands (Sigils)
+### 2.4 Reference syntax and compatibility
 
-To facilitate rapid authoring without sacrificing the auditability of the final code, the compiler accepts specific symbols (sigils) as synonyms for `ref` and `box`.
+The implemented borrowed-view spellings are `ref<T>`, `refmut<T>`, `ref(expr)`,
+and `refmut(expr)`. Boxes use `box<T>` and `box(expr)`.
 
-**Canonicalization Rule:**
-While the compiler accepts these sigils, standard formatters and linters are encouraged to replace them with their word-form equivalents (`ref`, `box`) in stored source files to maximize readability for reviewers.
+**Managed-reference contract (accepted design; implementation pending):**
+`&T` denotes a retainable shared mutable reference, and `&place` takes the address
+of an existing mutable place (§7.5). It is **not** sugar for `ref<T>` or
+`ref(place)`. Formatters MUST preserve this distinction and the `&` spelling.
+`?&T` is an explicitly nullable managed reference.
 
-| Sigil | Word-form Equivalent | Meaning | Usage (Type) | Usage (Expr) |
-| :--- | :--- | :--- | :--- | :--- |
-| **`&`** | `ref` | Borrowed View | `x: &T` $\to$ `x: ref<T>` | `&x` $\to$ `ref(x)` |
-| **`^`** | `box` | Owned Handle | `x: ^T` $\to$ `x: box<T>` | `^x` $\to$ `box(x)` |
-| **`?`** | `?` | Nullable | `x: ?T` $\to$ `x: ?T` | N/A |
+Earlier revisions documented prefix `&` as borrowed-view sugar and prefix `^`
+as box sugar, but the parser did not accept either prefix form in type or
+expression position. Consequently, no accepted prefix program is silently
+reinterpreted by this design. Explicit word-form borrows and boxes remain
+supported. Prefix `^` is not introduced by the managed-reference change.
 
-**Sigil Usage Rules:**
-1.  **Type Position:** Sigils may replace the generic type wrapper.
-    *   `&^int` is equivalent to `ref<box<int>>`.
-    *   `?^string` is equivalent to `?box<string>`.
-2.  **Expression Position:** Sigils act as prefix operators.
-    *   `let r = &x;` is equivalent to `let r = ref(x);`.
-    *   `let b = ^10;` is equivalent to `let b = box(10);`.
-    *   `let b = ^(10);` is equivalent to `let b = box(10);`.
-
-**Rationale for `^` (Caret):**
-The `^` symbol visually suggests a "pointer" or "handle" (pointing up to the heap). The `@` symbol is reserved for Attributes (§19).
+Infix `&` and `^`, and compound assignments `&=` and `^=`, retain their bitwise
+meanings (§9.3). Prefix `&` is reserved until the location, lifetime, capability,
+and collection-safety guarantees in §7.5 are implemented together.
 
 ---
 
@@ -559,8 +555,9 @@ Types in v1:
 - Primitive: `int`, `float`, `bool`, `char`, `unit`, `ptr`
 - Built-in value types: `string`, `array<T>`, tuples `(T1, T2, ...)`
 - Nullability: `?T`
-- Borrowed view: `ref<T>` (Input: `&T`)
-- Owned heap handle: `box<T>` (Input: `^T`)
+- Borrowed view: `ref<T>`, `refmut<T>`
+- Owned heap handle: `box<T>`
+- Retainable shared mutable reference: `&T` (accepted design; implementation pending, §7.5)
 - Function types: `fn(T1, T2, ...) -> R`, `fn[effects](T1, T2, ...) -> R` (§3.8)
 - User-defined: `struct Name(...)`, `enum Name(...)`, `proto Name { ... }`
 - Compile-time generics: `T`, `array<T>`, `box<T>`, etc. (§20)
@@ -803,9 +800,12 @@ Differences:
 `ref<?T>` / `refmut<?T>` are permitted and mean a view of a nullable place.
 
 > Why two types: the read/write capability must be visible in a function signature so a
-> caller can tell whether `fn f(a: ref<A>)` may mutate its argument (it may not) versus
+> caller can tell whether `fn f(a: ref<A>)` may mutate through `a` (it may not) versus
 > `fn f(a: refmut<A>)` (it may). A single always-mutable borrow cannot express this and
 > would silently defeat the immutability of `let`.
+
+Read-only is a capability of this view, not a promise that another alias cannot
+mutate the referent. `refmut<T>` does not imply Rust-style exclusive access.
 
 ---
 
@@ -1425,11 +1425,13 @@ a turbofish. The explicit form `min<float>(a, b)` remains valid, and is still
 
 ---
 
-## 7. Borrowed views (`ref<T>`) and boxes (`box<T>`)
+## 7. References, borrowed views, and boxes
 
-### 7.1 Meaning of ref<T> (Input: &T)
+### 7.1 Meaning of ref<T>
 
-A value of type `ref<T>` is a borrowed view of an addressable location holding a `T`. Mutation of the referent through `ref<T>` is permitted: see "Operations" below.
+A value of type `ref<T>` is a read-only borrowed view of an addressable location
+holding a `T`. Mutation through this view is forbidden, even if the underlying
+location is mutable through another alias.
 
 - Dereference: `*r` reads the current value of the referent location.
 - Read semantics: `*r` yields a value of type `T`:
@@ -1441,7 +1443,8 @@ A value of type `ref<T>` is a borrowed view of an addressable location holding a
 - Member access (`r.field`) and method calls (`r.method(...)`) are permitted without copying `T`:
   - These operations access the referent location directly.
   - Only explicit dereference (`*r`) is restricted by the `T: Copy` requirement.
-- Assignments through `ref<T>` (`r.field = …`, `*r = …`) are well-typed when the underlying location is itself a mutable place (§7.6).
+- Assignments through `ref<T>` (`r.field = …`, `*r = …`) are ERROR.
+- `refmut<T>` permits these assignments when the target type matches (§7.6).
 
 ### 7.2 Taking views
 
@@ -1461,9 +1464,9 @@ In v1, borrowing is always explicit:
 
 ### 7.3 Non-escapable rule (hard rule in v1)
 
-Values of type `ref<T>` MUST NOT escape their scope.
+Values of type `ref<T>` or `refmut<T>` MUST NOT escape their scope.
 
-A `ref<T>` value MUST NOT be:
+A borrowed-view value MUST NOT be:
 - returned from a function
 - stored into a struct field
 - stored into an array element
@@ -1472,9 +1475,19 @@ A `ref<T>` value MUST NOT be:
 - captured by closures (§9.7)
 - passed across host interop boundaries as a persistent value
 
+The rule is recursive: nullable values, tuples, arrays, maps, generic
+instantiations, enum payloads, closures, boxes, and managed cells cannot hide an
+escaping view. Taking the address of a slot containing a view does not extend
+the view's lifetime or grant retention. Neither `ref<T>` nor `refmut<T>` can
+convert to `&T` or `box<T>`.
+
+A callable signature such as `fn(ref<int>) -> int` does not itself store an
+argument view; a noncapturing callable with that signature may escape. Its
+actual captures and returned values are checked separately.
+
 Consequences:
-- User-defined types MUST NOT contain `ref<...>` fields.
-- `array<ref<T>>` is ERROR.
+- User-defined types MUST NOT contain borrowed-view fields.
+- `array<ref<T>>` and `array<refmut<T>>` are ERROR.
 
 **Example (ref cannot be stored in heap):**
 ```p7
@@ -1483,7 +1496,7 @@ let r = ref(x);
 let b = box(r);  // ERROR: cannot store ref<T> in box<...>
 ```
 
-### 7.4 Meaning of box<T> (Input: ^T)
+### 7.4 Meaning of box<T>
 
 A `box<T>` is an identity-bearing heap cell containing a `T`.
 
@@ -1491,7 +1504,6 @@ Operations (surface syntax v1):
 
 - **Construction (Explicit Allocation):** Allocation is always explicit.
   - Canonical: `box(expr)` allocates a new boxed cell containing `expr`.
-  - Shorthand: `^expr`
   - **Desugaring**: `box(expr)` desugars to `box<T>.new(expr)` where `T` is the type of `expr`. `box<T>.new` is an intrinsic method declared in the prelude.
 
 - Read / deref: `*b`
@@ -1518,9 +1530,101 @@ Operations (surface syntax v1):
   - `b.field`, `b.method(...)` act as if on the inner `T`.
   - Field assignment is allowed for boxed structs: `b.field = expr` updates the inner field in place (requires `b: box<S>`).
 
+### 7.5 Retainable shared mutable references (accepted design; implementation pending)
+
+This subsection specifies the target contract, not currently available compiler
+functionality. Public `&` syntax MUST remain unavailable until the guarantees
+below are enforced end to end.
+
+**Identity and lifetime**
+
+`&T` names a mutable location containing a `T`, without requiring a separate
+struct/class declaration. `&place` references that existing location; it does
+not copy the value into a fresh box. Every safe script-created reference has a
+traceable owner that stays alive while any reference, field projection, closure,
+protocol receiver, borrowed view, or external root needs it. A reference may be
+returned after its creator's frame exits. Unreachable cycles of managed cells
+are collectible.
+
+Taking an address repeatedly yields the same identity. `==` and `!=` compare
+owner identity plus projection path, not referent values: two equal-valued
+locations are distinct; repeated addresses of the same field are identical.
+Identity is preserved by capability reduction and transport across modules.
+No reference implies thread safety or satisfies `Send` merely by retaining its
+owner.
+
+**Addressable storage**
+
+Initially, eligible places are mutable local slots, parameter slots where
+mutation is permitted, dereferenced managed locations, and fixed-layout struct
+fields reached through such places. A plain immutable parameter remains
+immutable; its slot belongs to the callee, not the caller. A parameter containing
+a caller-supplied reference can still access that reference's referent.
+Existing module-variable address restrictions remain in force.
+
+`&place` requires write capability because `&T` permits mutation. Immutable
+storage and read-only views cannot grant it. A fresh value expression such as
+`&Point(1, 2)` materializes fresh mutable managed storage. That rule must not
+silently materialize a copy when the expression denotes an existing place.
+
+Once `r = &p` is formed, `p = replacement` updates the same location and is
+observed through `r`. Shadowing introduces a new location. A reference to `p.x`
+resolves that field through the current `p`; same-type replacement of `p`
+therefore changes what the field reference observes. It is not a snapshot of
+the old struct representation.
+
+Persistent enum-payload projections, array slots, map entries, and fields nested
+inside collection elements are initially ERROR. References to whole collection
+variables are supported. Use `array<&T>` or maps whose values are `&T` when
+elements need persistent identity; replacing an element then replaces a handle,
+not the identity of the old referent.
+
+**Capabilities and value flow**
+
+The capability-reducing chain is `box<T> -> &T -> refmut<T> -> ref<T>`.
+Transitive reductions are permitted, but no reverse conversion is permitted.
+Reducing to a scoped view does not grant retention. These are conversions
+between capabilities of the same referent, not general covariance: mutable
+wrappers are invariant in `T`. Existing explicit protocol packaging remains a
+separate operation and must preserve the owner's identity and capabilities.
+
+`box(expr)` continues to allocate a fresh managed cell, and boxes retain their
+existing ownership and foreign-finalization behavior. Converting a box to `&T`
+does not allocate new identity. `&T` is `Copy`; copying it shares the location.
+Copying a Copy-capable value makes independent value storage, including nested
+structs in copied value collections. The existing Copy opt-in and move defaults
+are unchanged.
+
+Moving non-Copy contents out of address-exposed storage is conservatively ERROR.
+Replacement must leave the location initialized. Dereference, assignment,
+member access, and method dispatch must use the current location, not a cached
+value or a raw address into a frame or growable buffer.
+
+**Scoped collection access**
+
+Element views are bounded, nonescaping accesses carrying an owner and projection.
+An active element view cannot be invalidated by growth, removal, replacement,
+another alias, or a re-entrant callback. Statically provable conflicts are
+rejected; remaining conflicts trap through an owner/place-based runtime guard,
+not a guard on only the old copy-on-write buffer. Guards release on normal
+return, throw, trap, and host failure. Read-only views are not immutable
+snapshots; noninvalidating alias writes need not be exclusive.
+
+**Interop**
+
+An unowned native pointer cannot become a safe retainable reference. This
+contract adds no external-pointer lifetime facility. Runtime-owned references
+require tracing through native argument and return representations and external
+roots, and cannot be imported from a different runtime. Foreign boxes retain
+their documented owned/nonowned distinction and finalization contract.
+
 ### 7.6 Ephemeral mutable-place semantics (v1)
 
-A **mutable place** (see §0) is a syntactic expression that may appear on the left side of an assignment statement (§10.2). Mutable places are **ephemeral**: they are not storable values, cannot be passed as arguments, cannot be returned from functions, and have no first-class mutable-reference type in v1.
+A **mutable place** (see §0) is a syntactic expression that may appear on the
+left side of an assignment statement (§10.2). A place expression is not itself
+a storable value. `refmut(place)` forms a scoped mutable view; the pending
+`&place` feature forms a retainable reference only for the eligible places in
+§7.5.
 
 #### 7.6.1 Mutable place forms
 
@@ -1551,7 +1655,8 @@ The following are **not** mutable places:
 Mutable places are ephemeral and exist only in specific syntactic positions:
 
 - A mutable place may appear as the `place` in an assignment statement `place = expr;` (§10.2) or a compound assignment statement `place op= expr;` (§10.2.1).
-- A mutable place may NOT be stored: there is no first-class mutable-reference value form in v1.
+- A mutable place expression may NOT be stored directly; scoped views and
+  retainable references are governed separately by §7.3 and §7.5.
 - A mutable place may NOT be returned from a function.
 
 #### 7.6.3 Local exclusivity restriction for boxed-array element places
@@ -1562,7 +1667,7 @@ When `xs[i]` is used as a mutable place within an expression, the same expressio
 
 ```p7
 struct Point(pub x: int, pub y: int) {
-  pub fn shift(ref self, dx: int) {
+  pub fn shift(refmut self, dx: int) {
     self.x = self.x + dx;
   }
 }
@@ -2253,8 +2358,11 @@ All captures in v1 use **by-value** semantics. When a closure captures a binding
 
 **Capture restrictions:**
 
-- `ref<T>` values MUST NOT be captured (§7.3). A closure that references a `ref<T>` binding from an enclosing scope is ERROR.
+- Values containing `ref<T>` or `refmut<T>` MUST NOT be captured (§7.3).
 - `box<T>` values may be captured. Because `box<T>` is structural-copyable and satisfies `Copy` (§6.3), capturing a `box<T>` copies the handle into the closure. Both the closure and the enclosing scope share the same heap cell — mutations through either handle are visible through the other.
+- Under the pending managed-reference contract (§7.5), capturing an `&T` copies
+  the reference and retains its owner; it does not copy the referent or permit
+  capture of a nested borrowed view.
 
 **Implicit capture set:**
 
@@ -2546,7 +2654,10 @@ For `ref<T>` parameters:
 - Caller MUST pass an addressable location explicitly with `ref(...)`:
   - `f(ref(x))`.
 
-Mutation requires `box<T>` parameters.
+Mutation through an argument requires a write-capable parameter:
+`refmut<T>` for scoped access, `box<T>` for shared heap identity, or `&T` under
+the pending managed-reference contract (§7.5). A value parameter is the
+callee's own slot, not an alias of the caller's slot.
 
 #### 11.3.1 Method-call auto-borrow sugar for `ref self` receivers
 
@@ -3547,6 +3658,12 @@ Runtime proto handles are:
 
 Static protos MUST NOT appear as `box<P>` or `ref<P>`.
 
+Under the pending managed-reference contract (§7.5), protocol transport must
+retain the original location owner and projection rather than snapshot a struct
+heap index. Packaging a receiver must not gain write or retention capability;
+borrowed protocol views remain recursively nonescaping. The contract does not
+redesign the existing protocol storage model.
+
 #### 18.4.1 Borrowed proto handles: `ref<P>`
 
 **Well-formedness:**
@@ -3690,7 +3807,7 @@ let mut t = Tally(0);
 t.tick();                          // ok: §11.3.1 auto-borrow
 
 // Dynamic dispatch via box<P>
-let bp: box<Ticker> = ^Tally(0);
+let bp: box<Ticker> = box(Tally(0));
 bp.tick();                          // ok: ref self auto-borrows *bp
 let v = bp.value();                 // ok
 

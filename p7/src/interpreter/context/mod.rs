@@ -14,10 +14,12 @@ mod box_heap;
 mod execution;
 pub use execution::encode_return_ty;
 mod gc;
+mod location;
 mod modules;
 
 pub use box_heap::BoxHeap;
 pub use data::*;
+pub use location::{FieldProjection, ManagedLocation};
 
 /// Registration metadata for an `@foreign` proto. Created via
 /// [`Context::register_foreign_type`] before any module that uses the proto
@@ -98,6 +100,8 @@ pub struct Context {
     // Host-owned values that must survive GC compaction. These are used by
     // embedding runtimes that keep script state between calls.
     external_roots: Vec<Option<Data>>,
+    // Arguments and callback results held in Rust locals during host calls.
+    host_invocation_roots: Vec<Vec<usize>>,
     // Native extensions use monotonic tokens so a released callback can
     // never alias a later callback that reuses an external-root slot.
     native_callback_roots: HashMap<u64, usize>,
@@ -157,6 +161,7 @@ impl Context {
             foreign_tag_bases: HashMap::new(),
             foreign_handles: HashMap::new(),
             external_roots: Vec::new(),
+            host_invocation_roots: Vec::new(),
             native_callback_roots: HashMap::new(),
             next_native_callback_token: 1,
             native_error_frames: Vec::new(),
@@ -212,6 +217,13 @@ impl Context {
     pub fn remove_external_root(&mut self, idx: usize) {
         if let Some(slot) = self.external_roots.get_mut(idx) {
             *slot = None;
+        }
+    }
+
+    pub(super) fn root_host_temporary(&mut self, value: &Data) {
+        if !self.host_invocation_roots.is_empty() {
+            let root = self.add_external_root(value.clone());
+            self.host_invocation_roots.last_mut().unwrap().push(root);
         }
     }
 
@@ -298,7 +310,21 @@ impl Context {
     where
         F: Fn(&mut Context) -> ContextResult<()> + 'static,
     {
-        self.host_functions.insert(name, Rc::new(func));
+        self.host_functions.insert(
+            name,
+            Rc::new(move |context| {
+                // Host code pops arguments into Rust locals before it may re-enter
+                // the VM. Keep those values reachable until this invocation exits.
+                let values = Data::tuple(context.stack_frame()?.stack.clone());
+                let root = context.add_external_root(values);
+                context.host_invocation_roots.push(vec![root]);
+                let result = func(context);
+                for root in context.host_invocation_roots.pop().unwrap() {
+                    context.remove_external_root(root);
+                }
+                result
+            }),
+        );
     }
 
     /// Register a typed native function without exposing VM stack layout.

@@ -112,6 +112,10 @@ impl Context {
                 origin_module_idx,
                 ..
             } => (*concrete_type_id, *origin_module_idx as usize),
+            Data::ManagedReference {
+                dispatch: Some((concrete_type_id, origin_module_idx)),
+                ..
+            } => (*concrete_type_id, *origin_module_idx as usize),
             other => {
                 return Err(RuntimeError::Other(format!(
                     "push_proto_method: expected proto receiver for method '{}', got {:?}",
@@ -305,6 +309,8 @@ impl Context {
             stack: Vec::new(),
             pc: target_pc,
             module_idx: closure_module_idx,
+            local_locations: Default::default(),
+            parameter_locations: Default::default(),
         };
         self.stack.push(frame);
 
@@ -319,10 +325,14 @@ impl Context {
             return Err(error);
         }
 
-        match self.stack_frame_mut() {
-            Ok(frame) if frame.stack.len() > caller_stack_len => Ok(frame.stack.pop()),
-            Ok(_) | Err(_) => Ok(None),
+        let value = match self.stack_frame_mut() {
+            Ok(frame) if frame.stack.len() > caller_stack_len => frame.stack.pop(),
+            Ok(_) | Err(_) => None,
+        };
+        if let Some(value) = &value {
+            self.root_host_temporary(value);
         }
+        Ok(value)
     }
 
     /// Invoke a closure that returns no value (unit).
@@ -352,6 +362,8 @@ impl Context {
             stack: Vec::new(),
             pc: target_pc,
             module_idx: closure_module_idx,
+            local_locations: Default::default(),
+            parameter_locations: Default::default(),
         };
         self.stack.push(frame);
 
@@ -420,6 +432,11 @@ impl Context {
                         .push(Data::String(string_const));
                 }
                 Instruction::Ldvar(idx) => {
+                    if let Some(location) = self.stack_frame()?.local_locations.get(&idx) {
+                        let value = self.read_location(location)?.clone();
+                        self.stack_frame_mut()?.stack.push(value);
+                        continue;
+                    }
                     let locals_len = self.stack_frame()?.locals.len();
                     if (idx as usize) < locals_len {
                         let local = self.stack_frame_mut()?.locals[idx as usize].clone();
@@ -431,8 +448,16 @@ impl Context {
                         )));
                     }
                 }
-                Instruction::Stvar(idx) => {
+                Instruction::Stvar(idx) | Instruction::Initvar(idx) => {
                     if let Some(data) = self.stack_frame_mut()?.stack.pop() {
+                        if matches!(instruction, Instruction::Initvar(_)) {
+                            self.stack_frame_mut()?.local_locations.remove(&idx);
+                        } else if let Some(location) =
+                            self.stack_frame()?.local_locations.get(&idx).cloned()
+                        {
+                            self.write_location(&location, data)?;
+                            continue;
+                        }
                         if idx as usize >= self.stack_frame_mut()?.locals.len() {
                             self.stack_frame_mut()?
                                 .locals
@@ -444,6 +469,11 @@ impl Context {
                     }
                 }
                 Instruction::Ldpar(param_id) => {
+                    if let Some(location) = self.stack_frame()?.parameter_locations.get(&param_id) {
+                        let value = self.read_location(location)?.clone();
+                        self.stack_frame_mut()?.stack.push(value);
+                        continue;
+                    }
                     let params_len = self.stack_frame()?.params.len();
                     if (param_id as usize) < params_len {
                         let param = self.stack_frame_mut()?.params[param_id as usize].clone();
@@ -816,6 +846,9 @@ impl Context {
                         // fast with `RuntimeError::StaleBoxHandle` instead of silently
                         // dispatching against a recycled slot.
                         let resolved_data = match &data {
+                            Data::ManagedReference { location, .. } => {
+                                self.read_location(location)?.clone()
+                            }
                             Data::BoxRef { idx, generation }
                             | Data::ProtoBoxRef {
                                 box_idx: idx,
@@ -885,6 +918,9 @@ impl Context {
                     // See `Instruction::Ldfield` above for the rationale behind generation
                     // validation.
                     let resolved_ref = match &struct_ref_data {
+                        Data::ManagedReference { location, .. } => {
+                            self.read_location(location)?.clone()
+                        }
                         Data::BoxRef { idx, generation }
                         | Data::ProtoBoxRef {
                             box_idx: idx,
@@ -1038,6 +1074,62 @@ impl Context {
                         self.allocation_count = 0;
                     }
                 }
+                Instruction::AddressLocal(index) | Instruction::AddressParameter(index) => {
+                    let location = if matches!(instruction, Instruction::AddressLocal(_)) {
+                        self.address_local(index)?
+                    } else {
+                        self.address_parameter(index)?
+                    };
+                    self.stack_frame_mut()?.stack.push(Data::ManagedReference {
+                        location,
+                        dispatch: None,
+                    });
+                }
+                Instruction::ProjectField(index) => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let location = self.location_from_data(value)?;
+                    let location = self.project_location(location, index)?;
+                    self.stack_frame_mut()?.stack.push(Data::ManagedReference {
+                        location,
+                        dispatch: None,
+                    });
+                }
+                Instruction::LocationLoad => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let location = self.location_from_data(value)?;
+                    let value = self.read_location(&location)?.clone();
+                    self.stack_frame_mut()?.stack.push(value);
+                }
+                Instruction::LocationStore => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let target = self.stack_frame_mut()?.pop()?;
+                    let location = self.location_from_data(target)?;
+                    self.write_location(&location, value)?;
+                }
+                Instruction::BoxToReference => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let dispatch = match &value {
+                        Data::ProtoBoxRef {
+                            concrete_type_id,
+                            origin_module_idx,
+                            ..
+                        } => Some((*concrete_type_id, *origin_module_idx)),
+                        Data::ManagedReference { dispatch, .. } => *dispatch,
+                        _ => None,
+                    };
+                    let location = self.location_from_data(value)?;
+                    self.stack_frame_mut()?
+                        .stack
+                        .push(Data::ManagedReference { location, dispatch });
+                }
+                Instruction::LocationAlloc => {
+                    let value = self.stack_frame_mut()?.pop()?;
+                    let location = self.allocate_location(value);
+                    self.stack_frame_mut()?.stack.push(Data::ManagedReference {
+                        location,
+                        dispatch: None,
+                    });
+                }
                 Instruction::BoxDeref => {
                     // Pop BoxRef from stack, load value from box, push value
                     let box_ref = self
@@ -1046,6 +1138,10 @@ impl Context {
                         .pop()
                         .ok_or(RuntimeError::StackUnderflow)?;
                     match box_ref {
+                        Data::ManagedReference { location, .. } => {
+                            let value = self.read_location(&location)?.clone();
+                            self.stack_frame_mut()?.stack.push(value);
+                        }
                         Data::BoxRef { idx, generation }
                         | Data::ProtoBoxRef {
                             box_idx: idx,
@@ -1108,7 +1204,13 @@ impl Context {
                         .pop()
                         .ok_or(RuntimeError::StackUnderflow)?;
 
-                    if let Data::StructRef(ref_idx) = struct_ref {
+                    if let Data::ManagedReference { location, .. } = struct_ref {
+                        self.validate_managed_receiver(&location)?;
+                        self.stack_frame_mut()?.stack.push(Data::ManagedReference {
+                            location,
+                            dispatch: Some((concrete_type_id, origin_module_idx)),
+                        });
+                    } else if let Data::StructRef(ref_idx) = struct_ref {
                         // Struct heap doesn't have a GC yet, so `generation` is reserved as 0.
                         self.stack_frame_mut()?.stack.push(Data::ProtoRefRef {
                             ref_idx,
@@ -1157,6 +1259,10 @@ impl Context {
                         | Data::ProtoRefRef {
                             concrete_type_id,
                             origin_module_idx,
+                            ..
+                        } => (*concrete_type_id, *origin_module_idx as usize),
+                        Data::ManagedReference {
+                            dispatch: Some((concrete_type_id, origin_module_idx)),
                             ..
                         } => (*concrete_type_id, *origin_module_idx as usize),
                         _ => {
@@ -1425,6 +1531,8 @@ impl Context {
                                 stack: Vec::new(),
                                 pc: target_pc,
                                 module_idx: closure_module_idx,
+                                local_locations: Default::default(),
+                                parameter_locations: Default::default(),
                             };
                             self.stack.push(frame);
                         }
@@ -1435,6 +1543,10 @@ impl Context {
                         }
                     }
                 }
+            }
+            if self.allocation_count >= self.gc_threshold {
+                self.collect_garbage()?;
+                self.allocation_count = 0;
             }
         }
 

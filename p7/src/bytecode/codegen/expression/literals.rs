@@ -187,6 +187,12 @@ impl Generator {
             first_expr_type
         };
 
+        if self.type_contains_ref(&element_type) {
+            return Err(SemanticError::Other(
+                "Array element cannot contain a non-escapable borrowed view".into(),
+            ));
+        }
+
         // Push element count onto stack
         self.builder.ldi(elements.len() as i64);
 
@@ -242,6 +248,11 @@ impl Generator {
         // Generate code for all key-value pairs and check types are consistent
         let first_key_type = self.generate_expression(pairs[0].0.clone())?;
         let first_val_type = self.generate_expression(pairs[0].1.clone())?;
+        if self.type_contains_ref(&first_key_type) || self.type_contains_ref(&first_val_type) {
+            return Err(SemanticError::Other(
+                "HashMap cannot contain a non-escapable borrowed view".into(),
+            ));
+        }
 
         for (key_expr, val_expr) in &pairs[1..] {
             let key_type = self.generate_expression(key_expr.clone())?;
@@ -434,6 +445,16 @@ impl Generator {
             }
         }
 
+        if let Some((name, _, _)) = free_vars
+            .iter()
+            .find(|(_, ty, _)| self.type_contains_ref(ty))
+        {
+            return Err(SemanticError::Other(format!(
+                "Cannot capture '{}' because it contains a non-escapable borrowed view",
+                name,
+            )));
+        }
+
         let capture_count = free_vars.len() as u32;
 
         // Build the closure's parameter list: captures first, then declared params
@@ -458,6 +479,11 @@ impl Generator {
         self.local_scope = Some(LocalSymbolScope::new(closure_params));
 
         let body_type = self.generate_expression(body)?;
+        if self.type_contains_ref(&body_type) {
+            return Err(SemanticError::Other(
+                "Closure cannot return a non-escapable borrowed view".into(),
+            ));
+        }
         self.builder.ret();
 
         self.local_scope = saved_scope;
@@ -566,15 +592,39 @@ impl Generator {
             Expression::ForceUnwrap { operand, .. } => {
                 Self::collect_identifiers_recursive(operand, names);
             }
-            Expression::Ref(inner) => {
+            Expression::Ref(inner) | Expression::RefMut(inner) => {
                 Self::collect_identifiers_recursive(inner, names);
             }
             Expression::Cast { expression, .. } => {
                 Self::collect_identifiers_recursive(expression, names);
             }
-            Expression::Loop { body, .. } | Expression::While { body, .. } => {
+            Expression::Loop { body, .. } => {
                 Self::collect_identifiers_recursive(body, names);
             }
+            Expression::While {
+                condition, body, ..
+            } => {
+                Self::collect_identifiers_recursive(condition, names);
+                Self::collect_identifiers_recursive(body, names);
+            }
+            Expression::TupleLiteral { elements, .. } => {
+                for element in elements {
+                    Self::collect_identifiers_recursive(element, names);
+                }
+            }
+            Expression::MapLiteral { pairs, .. } => {
+                for (key, value) in pairs {
+                    Self::collect_identifiers_recursive(key, names);
+                    Self::collect_identifiers_recursive(value, names);
+                }
+            }
+            Expression::StructUpdate { base, updates, .. } => {
+                Self::collect_identifiers_recursive(base, names);
+                for (_, value) in updates {
+                    Self::collect_identifiers_recursive(value, names);
+                }
+            }
+            Expression::BlockValue(value) => Self::collect_identifiers_recursive(value, names),
             Expression::ForIn { iterable, body, .. } => {
                 Self::collect_identifiers_recursive(iterable, names);
                 Self::collect_identifiers_recursive(body, names);

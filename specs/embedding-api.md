@@ -50,6 +50,12 @@ The adapter:
 - Validates argument and return runtime shapes.
 - Converts mismatches into runtime traps.
 
+Arguments, other evaluation-stack temporaries, and results returned by
+`Context::call_closure` remain GC roots for the duration of a host invocation,
+including subsequent re-entrant calls. Temporary roots are released on success
+or a reported host error. Host code retaining values after returning must still
+use an explicit root.
+
 The older `register_host_function` API remains available for builtins and
 foreign-proto compatibility, but now accepts stateful closures. New extensions
 should use typed native functions.
@@ -67,6 +73,26 @@ A root:
 
 Root release is flushed before and after script calls and before mutable
 context access.
+
+The accepted managed-reference design (`&T`, language spec §7.5) is not yet a
+public embedding capability. Its eventual implementation must trace location
+owners and field projections through roots, native arguments, callbacks, and
+protocol receivers. An unowned native pointer is not a safe retainable
+reference, and values from another runtime must not be accepted as local
+managed references. Existing foreign-box ownership/finalization is unchanged.
+
+GC follows only reachable struct graphs, including borrowed protocol receivers;
+historical struct allocations are not roots. Struct storage itself is currently
+not reclaimed or compacted. This does not keep otherwise unreachable managed
+cells alive, and traversal is cycle-safe across struct and box edges.
+
+The internal location foundation uses stable generational managed-cell handles
+and owner-relative fixed-field projections. Its bytecode opcodes are appended
+at 57-64; previous opcode encodings and serialized semantic-type discriminants
+are unchanged. Existing modules remain readable by the updated runtime, but an
+older runtime cannot execute location instructions. No native C ABI value kind
+or ABI version is added: source-level retained references and native reference
+transport are not yet enabled.
 
 ## Callbacks
 

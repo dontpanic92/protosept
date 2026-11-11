@@ -346,16 +346,16 @@ impl Generator {
     /// `array<refmut<T>>` are ERROR. Until `type_to_parsed_type` became total
     /// this was masked: the element type failed to round-trip and surfaced as
     /// a misleading `TypeNotFound` from the first array-method call instead.
-    fn reject_borrowed_array_element(element: &Type, parsed: &ParsedType) -> SaResult<()> {
-        let kind = match element {
-            Type::Reference(_) => "ref<T>",
-            Type::RefMut(_) => "refmut<T>",
-            _ => return Ok(()),
-        };
+    fn reject_borrowed_array_element(&self, element: &Type, parsed: &ParsedType) -> SaResult<()> {
+        if !self.type_contains_ref(element) {
+            return Ok(());
+        }
         let (line, col) = parsed_type_pos(parsed);
         Err(SemanticError::Other(format!(
             "Array element type cannot be a borrowed view '{}' - borrowed views are non-escapable and cannot be stored in an array at line {} column {}",
-            kind, line, col
+            element.to_string(),
+            line,
+            col
         )))
     }
 
@@ -393,7 +393,7 @@ impl Generator {
             }
             ParsedType::Array(a) => {
                 let ty = self.get_semantic_type(a)?;
-                Self::reject_borrowed_array_element(&ty, a)?;
+                self.reject_borrowed_array_element(&ty, a)?;
                 Ok(Type::Array(Box::new(ty)))
             }
             ParsedType::Nullable(n) => {
@@ -412,6 +412,11 @@ impl Generator {
                         )));
                     }
                     let inner_ty = self.get_semantic_type(&type_args[0])?;
+                    if self.type_contains_ref(&inner_ty) {
+                        return Err(SemanticError::Other(
+                            "Cannot store a non-escapable borrowed view in box<T>".into(),
+                        ));
+                    }
                     return Ok(Type::BoxType(Box::new(inner_ty)));
                 }
 
@@ -443,7 +448,7 @@ impl Generator {
                         )));
                     }
                     let inner_ty = self.get_semantic_type(&type_args[0])?;
-                    Self::reject_borrowed_array_element(&inner_ty, &type_args[0])?;
+                    self.reject_borrowed_array_element(&inner_ty, &type_args[0])?;
                     return Ok(Type::Array(Box::new(inner_ty)));
                 }
 
@@ -459,6 +464,11 @@ impl Generator {
                     }
                     let key_ty = self.get_semantic_type(&type_args[0])?;
                     let val_ty = self.get_semantic_type(&type_args[1])?;
+                    if self.type_contains_ref(&key_ty) || self.type_contains_ref(&val_ty) {
+                        return Err(SemanticError::Other(
+                            "HashMap cannot contain a non-escapable borrowed view".into(),
+                        ));
+                    }
                     return Ok(Type::Map(Box::new(key_ty), Box::new(val_ty)));
                 }
 

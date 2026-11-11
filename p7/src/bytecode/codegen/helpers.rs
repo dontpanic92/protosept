@@ -37,6 +37,11 @@ impl Generator {
         return_type: &Type,
         pos: Option<SourcePos>,
     ) -> SaResult<()> {
+        if self.type_contains_ref(block_type) {
+            return Err(SemanticError::Other(
+                "Cannot return a value containing a non-escapable borrowed view".into(),
+            ));
+        }
         if block_type == return_type {
             return Ok(());
         }

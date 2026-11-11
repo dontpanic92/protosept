@@ -291,6 +291,25 @@ pub enum Instruction {
     /// Validate that the top-of-stack Data::Int is within [min, max].
     #[brw(magic = 56u8)]
     CheckIntRange(i64, i64),
+
+    /// Internal location foundation. Existing opcode encodings are unchanged.
+    #[brw(magic = 57u8)]
+    AddressLocal(u32),
+    #[brw(magic = 58u8)]
+    AddressParameter(u32),
+    #[brw(magic = 59u8)]
+    ProjectField(u32),
+    #[brw(magic = 60u8)]
+    LocationLoad,
+    #[brw(magic = 61u8)]
+    LocationStore,
+    #[brw(magic = 62u8)]
+    BoxToReference,
+    #[brw(magic = 63u8)]
+    LocationAlloc,
+    /// Start a fresh binding, unlike replacement of an existing exposed slot.
+    #[brw(magic = 64u8)]
+    Initvar(u32),
 }
 
 pub fn disassemble(instructions: &[u8]) -> Vec<Instruction> {

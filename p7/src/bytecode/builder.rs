@@ -53,6 +53,38 @@ impl ByteCodeBuilder {
         self.add_instruction(Instruction::Ldpar(param_id));
     }
 
+    pub fn address_local(&mut self, index: u32) {
+        self.add_instruction(Instruction::AddressLocal(index));
+    }
+
+    pub fn address_parameter(&mut self, index: u32) {
+        self.add_instruction(Instruction::AddressParameter(index));
+    }
+
+    pub fn project_field(&mut self, index: u32) {
+        self.add_instruction(Instruction::ProjectField(index));
+    }
+
+    pub fn location_load(&mut self) {
+        self.add_instruction(Instruction::LocationLoad);
+    }
+
+    pub fn location_store(&mut self) {
+        self.add_instruction(Instruction::LocationStore);
+    }
+
+    pub fn box_to_reference(&mut self) {
+        self.add_instruction(Instruction::BoxToReference);
+    }
+
+    pub fn location_alloc(&mut self) {
+        self.add_instruction(Instruction::LocationAlloc);
+    }
+
+    pub fn initvar(&mut self, index: u32) {
+        self.add_instruction(Instruction::Initvar(index));
+    }
+
     /// Load a field from a struct value (by field index).
     pub fn ldfield(&mut self, field_index: u32) {
         self.add_instruction(Instruction::Ldfield(field_index));

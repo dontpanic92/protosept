@@ -56,6 +56,9 @@ impl MapKey {
                     "HashMap key type is not hashable at runtime: box/proto reference".to_string(),
                 ))
             }
+            Data::ManagedReference { .. } => Err(RuntimeError::Other(
+                "HashMap key type is not hashable at runtime: managed reference".to_string(),
+            )),
             Data::Array(_) => Err(RuntimeError::Other(
                 "HashMap key type is not hashable at runtime: array".to_string(),
             )),
@@ -299,6 +302,11 @@ pub enum Data {
         idx: u32,
         generation: u32,
     },
+    ManagedReference {
+        location: super::ManagedLocation,
+        /// Concrete type and origin module for a packaged protocol receiver.
+        dispatch: Option<(u32, u32)>,
+    },
     /// Proto box reference: stores box slab handle and concrete struct
     /// type_id for dynamic dispatch.
     ///
@@ -497,6 +505,7 @@ macro_rules! arithmetic_op {
                 )));
             }
             (Data::BoxRef { .. }, _) | (_, Data::BoxRef { .. })
+            | (Data::ManagedReference { .. }, _) | (_, Data::ManagedReference { .. })
             | (Data::ProtoBoxRef { .. }, _) | (_, Data::ProtoBoxRef { .. })
             | (Data::ProtoRefRef { .. }, _) | (_, Data::ProtoRefRef { .. }) => {
                 // Arithmetic on box/proto references is invalid.
@@ -536,6 +545,11 @@ macro_rules! comparison_op {
         let (a, b) = frame.pop2()?;
         let is_equality_op = matches!(stringify!($op), "==" | "!=");
         match (a, b) {
+            (Data::ManagedReference { location: a, .. }, Data::ManagedReference { location: b, .. })
+                if is_equality_op =>
+            {
+                frame.push(Data::Int(((a == b) $op true) as i64));
+            }
             (Data::Int(a), Data::Int(b)) => {
                 frame.push(Data::Int((a $op b) as i64));
             }
@@ -573,6 +587,7 @@ macro_rules! comparison_op {
                 )));
             }
             (Data::BoxRef { .. }, _) | (_, Data::BoxRef { .. })
+            | (Data::ManagedReference { .. }, _) | (_, Data::ManagedReference { .. })
             | (Data::ProtoBoxRef { .. }, _) | (_, Data::ProtoBoxRef { .. })
             | (Data::ProtoRefRef { .. }, _) | (_, Data::ProtoRefRef { .. }) => {
                 return Err(RuntimeError::Other("Comparison on box/proto reference".to_string()));
@@ -608,6 +623,8 @@ pub struct StackFrame {
     pub stack: Vec<Data>,
     pub pc: usize,
     pub module_idx: usize, // Which module this frame is executing from
+    pub(crate) local_locations: std::collections::HashMap<u32, super::ManagedLocation>,
+    pub(crate) parameter_locations: std::collections::HashMap<u32, super::ManagedLocation>,
 }
 
 impl StackFrame {
@@ -618,6 +635,8 @@ impl StackFrame {
             stack: Vec::new(),
             pc: std::usize::MAX,
             module_idx: 0, // Default to main module
+            local_locations: std::collections::HashMap::new(),
+            parameter_locations: std::collections::HashMap::new(),
         }
     }
 

@@ -23,88 +23,73 @@ impl Context {
 
     /// Mark phase: traverse all roots and mark reachable boxes
     fn mark_reachable(&self, marked: &mut HashSet<u32>) {
-        // Mark from all stack frames
+        let mut pending = Vec::new();
         for frame in &self.stack {
-            // Mark boxes in evaluation stack
-            for data in &frame.stack {
-                self.mark_data(data, marked);
-            }
-            // Mark boxes in local variables
-            for data in &frame.locals {
-                self.mark_data(data, marked);
-            }
-            // Mark boxes in parameters
-            for data in &frame.params {
-                self.mark_data(data, marked);
-            }
-        }
-
-        // Mark from heap-allocated structs (they may contain box references)
-        for struct_obj in &self.heap {
-            for data in &struct_obj.fields {
-                self.mark_data(data, marked);
-            }
-        }
-
-        // Mark from module-level variables (thread-local globals)
-        for vars in &self.module_vars {
-            for data in vars {
-                self.mark_data(data, marked);
-            }
-        }
-
-        for root in &self.external_roots {
-            if let Some(data) = root {
-                self.mark_data(data, marked);
-            }
-        }
-    }
-
-    /// Recursively mark a data value and any boxes it references
-    fn mark_data(&self, data: &Data, marked: &mut HashSet<u32>) {
-        match data {
-            Data::BoxRef { idx, .. } | Data::ProtoBoxRef { box_idx: idx, .. } => {
-                // If we haven't marked this box yet, mark it and recursively mark its contents.
-                // We use `get_unchecked` here: the mark phase walks live reachable references,
-                // and a stale handle reachable from a dead struct would simply not find a slot.
-                if marked.insert(*idx)
-                    && let Some(box_data) = self.box_heap.get_unchecked(*idx)
+            pending.extend(&frame.stack);
+            pending.extend(&frame.locals);
+            pending.extend(&frame.params);
+            for location in frame
+                .local_locations
+                .values()
+                .chain(frame.parameter_locations.values())
+            {
+                if location.runtime_id == self.instance_id()
+                    && let Ok(value) = self.box_heap.get(location.owner, location.generation)
+                    && marked.insert(location.owner)
                 {
-                    self.mark_data(box_data, marked);
+                    pending.push(value);
                 }
             }
-            Data::StructRef(idx) => {
-                if let Some(struct_obj) = self.heap.get(*idx as usize) {
-                    for field_data in &struct_obj.fields {
-                        self.mark_data(field_data, marked);
+        }
+
+        for vars in &self.module_vars {
+            pending.extend(vars);
+        }
+        pending.extend(self.external_roots.iter().flatten());
+
+        let mut structs = HashSet::new();
+        while let Some(data) = pending.pop() {
+            match data {
+                Data::ManagedReference { location, .. } => {
+                    if location.runtime_id == self.instance_id()
+                        && let Ok(value) = self.box_heap.get(location.owner, location.generation)
+                        && marked.insert(location.owner)
+                    {
+                        pending.push(value);
                     }
                 }
-            }
-            Data::Array(elements) => {
-                for elem in elements.iter() {
-                    self.mark_data(elem, marked);
+                Data::BoxRef { idx, generation }
+                | Data::ProtoBoxRef {
+                    box_idx: idx,
+                    generation,
+                    ..
+                } => {
+                    if let Ok(value) = self.box_heap.get(*idx, *generation)
+                        && marked.insert(*idx)
+                    {
+                        pending.push(value);
+                    }
                 }
-            }
-            Data::Some(inner) => {
-                self.mark_data(inner, marked);
-            }
-            Data::Closure { captures, .. } => {
-                for capture in captures.iter() {
-                    self.mark_data(capture, marked);
+                Data::StructRef(idx) | Data::ProtoRefRef { ref_idx: idx, .. } => {
+                    if structs.insert(*idx)
+                        && let Some(value) = self.heap.get(*idx as usize)
+                    {
+                        pending.extend(&value.fields);
+                    }
                 }
-            }
-            Data::Tuple(elements) => {
-                for elem in elements.iter() {
-                    self.mark_data(elem, marked);
+                Data::Array(elements) | Data::Tuple(elements) => {
+                    pending.extend(elements.iter());
                 }
-            }
-            Data::Map(map) => {
-                for entry in map.entries() {
-                    self.mark_data(entry.key(), marked);
-                    self.mark_data(entry.value(), marked);
+                Data::Some(inner) => pending.push(inner),
+                Data::Closure { captures, .. } => pending.extend(captures.iter()),
+                Data::Map(map) => {
+                    for entry in map.entries() {
+                        pending.push(entry.key());
+                        pending.push(entry.value());
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 

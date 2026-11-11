@@ -206,3 +206,61 @@ fn native_runtime_pointer_remains_stable_when_runtime_moves() {
     let address_after_move = runtime.context() as *const _ as usize;
     assert_eq!(address_after_move, address_before_move);
 }
+
+#[test]
+fn native_temporary_arguments_survive_reentrant_gc_and_release_on_error() {
+    let module = compile(
+        r#"
+    struct Holder(pub value: box<int>);
+
+    @intrinsic(name="host.consume")
+    fn consume(value: Holder, callback: fn() -> int) -> int;
+
+    @intrinsic(name="host.gc")
+    fn gc() -> int;
+
+    fn run() -> int {
+        consume(Holder(box(42)), () => gc())
+    }
+    "#,
+    );
+    let mut runtime = Runtime::new();
+    runtime.register_native_function(
+        "host.gc",
+        NativeSignature::new(Vec::new(), Some(NativeType::Int)),
+        |context, _args| {
+            context.collect_garbage()?;
+            Ok(Some(Data::Int(0)))
+        },
+    );
+    runtime.register_native_function(
+        "host.consume",
+        NativeSignature::new(
+            vec![NativeType::Any, NativeType::Closure],
+            Some(NativeType::Int),
+        ),
+        |context, args| {
+            context.call_closure(&args[1], Vec::new())?;
+            let Data::StructRef(struct_idx) = &args[0] else {
+                panic!("expected Holder");
+            };
+            let Data::BoxRef { idx, generation } = context.heap[*struct_idx as usize].fields[0]
+            else {
+                panic!("expected boxed field");
+            };
+            assert_eq!(context.box_heap.get(idx, generation)?, &Data::Int(42));
+            Err(p7::errors::RuntimeError::Other("host failure".into()))
+        },
+    );
+    runtime.load_module(module);
+
+    let outcome = runtime.call("run", Vec::new()).expect("call");
+    assert!(
+        matches!(outcome, CallOutcome::Trapped(error) if error.to_string().contains("host failure"))
+    );
+    runtime
+        .context_mut()
+        .collect_garbage()
+        .expect("release roots");
+    assert_eq!(runtime.context().box_heap.live_count(), 0);
+}

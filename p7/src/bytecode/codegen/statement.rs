@@ -1744,7 +1744,7 @@ impl Generator {
                     }
                 }
 
-                if matches!(ty, Type::Reference(_) | Type::RefMut(_)) {
+                if self.type_contains_ref(&ty) {
                     return Err(SemanticError::Other(
                         "Cannot return a non-escapable ref value".to_string(),
                     ));

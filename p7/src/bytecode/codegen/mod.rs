@@ -887,13 +887,11 @@ impl Generator {
             Type::HandleType(inner) => self.type_contains_ref(inner),
             Type::Nullable(inner) => self.type_contains_ref(inner),
             Type::Tuple(elements) => elements.iter().any(|t| self.type_contains_ref(t)),
-            Type::Function {
-                params,
-                return_type,
-            } => {
-                params.iter().any(|t| self.type_contains_ref(t))
-                    || self.type_contains_ref(return_type)
-            }
+            Type::Map(key, value) => self.type_contains_ref(key) || self.type_contains_ref(value),
+            Type::ProtoGeneric { args, .. } => args.iter().any(|t| self.type_contains_ref(t)),
+            // Callable signatures do not store their argument values.
+            // Actual closure captures and results are checked separately.
+            Type::Function { .. } => false,
             _ => false,
         }
     }
@@ -1370,7 +1368,7 @@ impl Generator {
                 Type::Primitive(PrimitiveType::Unit)
             };
 
-            if matches!(ret_type, Type::Reference(_) | Type::RefMut(_)) {
+            if self.type_contains_ref(&ret_type) {
                 return Err(SemanticError::Other(
                     "Functions cannot return non-escapable ref types".to_string(),
                 ));
@@ -1642,7 +1640,7 @@ impl Generator {
                 Type::Primitive(PrimitiveType::Unit)
             };
 
-            if matches!(ret_type, Type::Reference(_) | Type::RefMut(_)) {
+            if self.type_contains_ref(&ret_type) {
                 return Err(SemanticError::Other(
                     "Functions cannot return non-escapable ref types".to_string(),
                 ));

@@ -302,6 +302,16 @@ fn format_instruction(entry: &InstEntry, module: &Module) -> String {
         Instruction::CheckIntRange(min, max) => {
             format!("{}  check_int_range {} {}", offset_hex, min, max)
         }
+        Instruction::AddressLocal(index) => format!("{}  address_local {}", offset_hex, index),
+        Instruction::AddressParameter(index) => {
+            format!("{}  address_parameter {}", offset_hex, index)
+        }
+        Instruction::ProjectField(index) => format!("{}  project_field {}", offset_hex, index),
+        Instruction::LocationLoad => format!("{}  location_load", offset_hex),
+        Instruction::LocationStore => format!("{}  location_store", offset_hex),
+        Instruction::BoxToReference => format!("{}  box_to_reference", offset_hex),
+        Instruction::LocationAlloc => format!("{}  location_alloc", offset_hex),
+        Instruction::Initvar(index) => format!("{}  initvar {}", offset_hex, index),
     }
 }
 
@@ -348,5 +358,39 @@ mod tests {
 
         assert!(output.contains("ldi 42"));
         assert!(output.contains("ret"));
+    }
+
+    #[test]
+    fn decodes_location_instructions_alongside_existing_opcodes() {
+        let mut builder = ByteCodeBuilder::new();
+        builder.ldi(42);
+        builder.initvar(0);
+        builder.address_local(0);
+        builder.address_parameter(1);
+        builder.project_field(2);
+        builder.location_load();
+        builder.location_store();
+        builder.box_to_reference();
+        builder.location_alloc();
+        builder.ret();
+        let mut module = p7::compile("fn run() {}".into()).unwrap();
+        module.instructions = builder.get_bytecode();
+        let module = Module::from_bytes(&module.to_bytes()).unwrap();
+        let output = disassemble_module(&module);
+        for instruction in [
+            "000000  ldi 42",
+            "000009  initvar 0",
+            "00000e  address_local 0",
+            "000013  address_parameter 1",
+            "000018  project_field 2",
+            "00001d  location_load",
+            "00001e  location_store",
+            "00001f  box_to_reference",
+            "000020  location_alloc",
+            "000021  ret",
+        ] {
+            assert!(output.contains(instruction), "{output}");
+        }
+        assert!(!output.contains("error:"));
     }
 }
