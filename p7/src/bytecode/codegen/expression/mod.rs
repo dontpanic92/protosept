@@ -345,19 +345,19 @@ impl Generator {
             // For all other expressions, delegate to the regular generate_expression
             // and then apply checking-context coercions based on the expected type.
             other => {
-                // SAM coercion (§L2): a closure literal at a `box<P>`
+                // SAM coercion (§L2): a closure literal at a `box<P>` or `&P`
                 // expected-type site elaborates to an anonymous
                 // `struct[P]` + impl with the closure body as the proto's
                 // single method. The elaboration emits the method body
                 // out-of-line and leaves the call-site value (a
-                // `box<P>`) on the stack.
+                // internal `box<P>`) on the stack before capability reduction.
                 if let (
                     Expression::Closure {
                         parameters,
                         body,
                         pos,
                     },
-                    Some(Type::BoxType(inner)),
+                    Some(Type::BoxType(inner) | Type::RetainedReference(inner)),
                 ) = (&other, expected_type)
                     && let Type::Proto(proto_id) = inner.as_ref()
                 {
@@ -371,6 +371,10 @@ impl Generator {
                         pos_cloned,
                         proto_id,
                     )? {
+                        if let Some(expected @ Type::RetainedReference(_)) = expected_type {
+                            self.emit_capability_conversion(&ty, expected);
+                            return Ok(expected.clone());
+                        }
                         return Ok(ty);
                     }
                     // Fall through to ordinary closure codegen on
@@ -436,6 +440,8 @@ impl Generator {
             | (Type::Reference(a), Type::Reference(e))
             | (Type::RefMut(a), Type::RefMut(e))
             | (Type::RefMut(a), Type::Reference(e))
+            | (Type::RetainedReference(a), Type::RetainedReference(e))
+            | (Type::BoxType(a), Type::RetainedReference(e))
             | (Type::HandleType(a), Type::HandleType(e)) => Some((a.as_ref(), e.as_ref())),
             _ => None,
         };
@@ -455,6 +461,12 @@ impl Generator {
             {
                 // Proto wrappers already carry dynamic carrier metadata.
                 // Widening only changes the static view.
+                if matches!(
+                    (actual, expected),
+                    (Type::BoxType(_), Type::RetainedReference(_))
+                ) {
+                    self.builder.box_to_reference();
+                }
                 return Ok(Some(()));
             }
         }
@@ -462,6 +474,10 @@ impl Generator {
         let (is_box, needs_box_alloc, actual_inner, expected_inner) = match (actual, expected) {
             (Type::BoxType(a), Type::BoxType(e)) => (true, false, a.as_ref(), e.as_ref()),
             (Type::Reference(a), Type::Reference(e)) => (false, false, a.as_ref(), e.as_ref()),
+            (Type::RetainedReference(a), Type::RetainedReference(e))
+            | (Type::BoxType(a), Type::RetainedReference(e)) => {
+                (false, false, a.as_ref(), e.as_ref())
+            }
             // Auto-box: bare struct/enum value -> owned proto handle.
             (Type::Struct(_) | Type::Enum(_), Type::BoxType(e)) => (true, true, actual, e.as_ref()),
             _ => return Ok(None),
@@ -499,6 +515,12 @@ impl Generator {
         // for it before reinterpreting it as a proto handle.
         if needs_box_alloc {
             self.builder.box_alloc();
+        }
+        if matches!(
+            (actual, expected),
+            (Type::BoxType(_), Type::RetainedReference(_))
+        ) {
+            self.builder.box_to_reference();
         }
         self.generate_wrapper_to_proto_cast(type_id, proto_id, is_box, 0, 0)?;
         Ok(Some(()))

@@ -7,7 +7,7 @@
 //!
 //! [`BoxHeap`] solves this by giving every slot a stable index for its
 //! lifetime. Freed slots are returned to a free list (so memory is reused),
-//! and each slot carries a `u32` generation that is bumped on free. Every
+//! and each allocation carries a process-unique `u32` generation. Every
 //! [`Data::BoxRef`] / [`Data::ProtoBoxRef`] / [`Data::ProtoRefRef`] carries
 //! the slot's generation at allocation time; [`BoxHeap::get`] /
 //! [`BoxHeap::get_mut`] validate the generation and return
@@ -21,8 +21,11 @@
 //! changing the [`Data`] enum or the call sites that go through this API.
 
 use crate::errors::RuntimeError;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::data::{ContextResult, Data};
+
+static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
 
 /// Slab-allocated, generationally-versioned storage for boxed values.
 #[derive(Debug)]
@@ -58,16 +61,24 @@ impl BoxHeap {
     /// `(idx, generation)` handle. The caller is responsible for stamping
     /// `generation` onto any `Data::*BoxRef` it constructs.
     pub fn alloc(&mut self, value: Data) -> (u32, u32) {
+        // Legacy box handles have no runtime-id field. Unique generations
+        // prevent a handle from matching the same slot in another runtime.
+        let generation = NEXT_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+                generation.checked_add(1)
+            })
+            .expect("Managed allocation generation space exhausted");
         if let Some(idx) = self.free_list.pop() {
             self.slots[idx as usize] = Some(value);
+            self.gens[idx as usize] = generation;
             self.live_count += 1;
-            (idx, self.gens[idx as usize])
+            (idx, generation)
         } else {
             let idx = self.slots.len() as u32;
             self.slots.push(Some(value));
-            self.gens.push(0);
+            self.gens.push(generation);
             self.live_count += 1;
-            (idx, 0)
+            (idx, generation)
         }
     }
 
@@ -145,7 +156,7 @@ impl BoxHeap {
         self.live_count
     }
 
-    /// Free the slot at `idx`. Bumps the slot's generation so any
+    /// Free the slot at `idx`. Invalidates the slot's generation so any
     /// outstanding handle is detected as stale on next dereference.
     /// Returns the previously-stored value, if any. Calling `free` on
     /// an already-free slot is a no-op.
@@ -153,7 +164,7 @@ impl BoxHeap {
         let slot = self.slots.get_mut(idx as usize)?;
         let prev = slot.take();
         if prev.is_some() {
-            self.gens[idx as usize] = self.gens[idx as usize].wrapping_add(1);
+            self.gens[idx as usize] = 0;
             self.free_list.push(idx);
             self.live_count -= 1;
         }

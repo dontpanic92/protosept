@@ -97,11 +97,85 @@ impl Context {
         method_name: &str,
         args: Vec<Data>,
     ) -> ContextResult<()> {
+        let (module_idx, method_symbol_id) = self.resolve_proto_method(&receiver, method_name)?;
+        let (address, args_len) = {
+            let symbol = self.modules[module_idx]
+                .symbols
+                .get(method_symbol_id as usize)
+                .ok_or(RuntimeError::FunctionNotFound)?;
+
+            let (func_id, address) = match &symbol.kind {
+                crate::semantic::SymbolKind::Function { func_id, address } => (*func_id, *address),
+                crate::semantic::SymbolKind::HostMethod { .. } => {
+                    return Err(RuntimeError::Other(format!(
+                        "push_proto_method: use call_proto_method for host-dispatched method '{}'",
+                        method_name
+                    )));
+                }
+                _ => return Err(RuntimeError::FunctionNotFound),
+            };
+
+            let function_type = self.modules[module_idx]
+                .functions
+                .get(func_id as usize)
+                .ok_or(RuntimeError::FunctionNotFound)?;
+            if matches!(
+                function_type.params.first(),
+                Some(crate::semantic::Type::BoxType(_))
+            ) && !matches!(receiver, Data::BoxRef { .. } | Data::ProtoBoxRef { .. })
+            {
+                return Err(RuntimeError::Other(
+                    "A box receiver requires an owned box handle".into(),
+                ));
+            }
+            if matches!(
+                function_type.params.first(),
+                Some(crate::semantic::Type::RetainedReference(_))
+            ) {
+                self.retain_reference(&receiver)?;
+            }
+            (address, function_type.params.len())
+        };
+
+        if args_len != args.len() + 1 {
+            return Err(RuntimeError::Other(format!(
+                "Method '{}' expects {} argument(s) plus receiver, got {}",
+                method_name,
+                args_len.saturating_sub(1),
+                args.len()
+            )));
+        }
+        for value in &args {
+            self.validate_reference_graph(value, true)?;
+        }
+
+        let stack = &mut self.stack_frame_mut()?.stack;
+        stack.push(receiver);
+        stack.extend(args);
+
+        let mut new_frame = StackFrame::new();
+        new_frame.module_idx = module_idx;
+        new_frame.params = stack.split_off(stack.len() - args_len);
+        new_frame.pc =
+            self.resolve_instruction_address(module_idx, address, "proto method address")?;
+        self.stack.push(new_frame);
+        Ok(())
+    }
+
+    pub(super) fn resolve_proto_method(
+        &self,
+        receiver: &Data,
+        method_name: &str,
+    ) -> ContextResult<(usize, u32)> {
         if self.modules.is_empty() {
             return Err(RuntimeError::EntryPointNotFound);
         }
+        self.validate_reference_graph(receiver, true)?;
+        if let Data::ManagedReference { location, .. } = receiver {
+            self.read_location(location)?;
+        }
 
-        let (concrete_type_id, origin_module_idx) = match &receiver {
+        let (concrete_type_id, origin_module_idx) = match receiver {
             Data::ProtoBoxRef {
                 concrete_type_id,
                 origin_module_idx,
@@ -130,11 +204,10 @@ impl Context {
         // method on a script value (no frame at all, or one in an unrelated
         // sibling module) the `concrete_type_id` is meaningful only relative
         // to `origin_module_idx`.
-        let module_idx = if origin_module_idx < self.modules.len() {
-            origin_module_idx
-        } else {
-            self.stack.last().map(|f| f.module_idx).unwrap_or(0)
-        };
+        let module_idx = origin_module_idx;
+        if module_idx >= self.modules.len() {
+            return Err(RuntimeError::Other("Invalid protocol origin module".into()));
+        }
         let method_hash = Self::hash_method_name(method_name);
         let mut candidate_symbols = Vec::new();
 
@@ -186,50 +259,7 @@ impl Context {
             }
         };
 
-        let (address, args_len) = {
-            let symbol = self.modules[module_idx]
-                .symbols
-                .get(method_symbol_id as usize)
-                .ok_or(RuntimeError::FunctionNotFound)?;
-
-            let (func_id, address) = match &symbol.kind {
-                crate::semantic::SymbolKind::Function { func_id, address } => (*func_id, *address),
-                crate::semantic::SymbolKind::HostMethod { .. } => {
-                    return Err(RuntimeError::Other(format!(
-                        "push_proto_method: host-dispatched method '{}' is not supported",
-                        method_name
-                    )));
-                }
-                _ => return Err(RuntimeError::FunctionNotFound),
-            };
-
-            let function_type = self.modules[module_idx]
-                .functions
-                .get(func_id as usize)
-                .ok_or(RuntimeError::FunctionNotFound)?;
-            (address, function_type.params.len())
-        };
-
-        if args_len != args.len() + 1 {
-            return Err(RuntimeError::Other(format!(
-                "Method '{}' expects {} argument(s) plus receiver, got {}",
-                method_name,
-                args_len.saturating_sub(1),
-                args.len()
-            )));
-        }
-
-        let stack = &mut self.stack_frame_mut()?.stack;
-        stack.push(receiver);
-        stack.extend(args);
-
-        let mut new_frame = StackFrame::new();
-        new_frame.module_idx = module_idx;
-        new_frame.params = stack.split_off(stack.len() - args_len);
-        new_frame.pc =
-            self.resolve_instruction_address(module_idx, address, "proto method address")?;
-        self.stack.push(new_frame);
-        Ok(())
+        Ok((module_idx, method_symbol_id))
     }
 
     pub fn resume(&mut self) -> ContextResult<()> {
@@ -1219,32 +1249,8 @@ impl Context {
                 }
                 Instruction::BoxToReference => {
                     let value = self.stack_frame_mut()?.pop()?;
-                    let dispatch = match &value {
-                        Data::ProtoBoxRef {
-                            concrete_type_id,
-                            origin_module_idx,
-                            ..
-                        } => Some((*concrete_type_id, *origin_module_idx)),
-                        Data::ManagedReference { dispatch, .. } => *dispatch,
-                        _ => None,
-                    };
-                    let location = self.location_from_data(value)?;
-                    if !location.retainable {
-                        return Err(RuntimeError::Other(
-                            "Cannot upgrade a scoped view to a retained reference".into(),
-                        ));
-                    }
-                    if matches!(
-                        self.read_location(&location)?,
-                        Data::Foreign { owned: false, .. }
-                    ) {
-                        return Err(RuntimeError::Other(
-                            "Retained foreign references require an owned foreign lifetime".into(),
-                        ));
-                    }
-                    self.stack_frame_mut()?
-                        .stack
-                        .push(Data::ManagedReference { location, dispatch });
+                    let reference = self.retain_reference(&value)?;
+                    self.stack_frame_mut()?.stack.push(reference);
                 }
                 Instruction::LocationAlloc => {
                     let value = self.stack_frame_mut()?.pop()?;

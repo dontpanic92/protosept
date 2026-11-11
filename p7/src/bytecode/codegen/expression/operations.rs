@@ -1783,6 +1783,10 @@ impl Generator {
         }
 
         match (&expr_ty, &target_ty) {
+            (Type::BoxType(inner), Type::RetainedReference(target)) => {
+                self.builder.box_to_reference();
+                self.generate_wrapper_cast(inner, target, false, &target_ty, line, col)
+            }
             (Type::RetainedReference(inner), Type::RetainedReference(target)) => {
                 self.generate_wrapper_cast(inner, target, false, &target_ty, line, col)
             }

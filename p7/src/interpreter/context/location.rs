@@ -377,6 +377,11 @@ impl Context {
                         pending.push(self.box_heap.get(*idx, *generation)?);
                     }
                 }
+                Data::ProtoRefRef { .. } if !allow_scoped => {
+                    return Err(RuntimeError::Other(
+                        "Cannot retain a non-escapable borrowed protocol view".into(),
+                    ));
+                }
                 Data::StructRef(index) | Data::ProtoRefRef { ref_idx: index, .. } => {
                     if structures.insert(*index) {
                         let structure = self.heap.get(*index as usize).ok_or_else(|| {

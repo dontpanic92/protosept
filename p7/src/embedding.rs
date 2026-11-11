@@ -17,7 +17,6 @@ pub enum CallOutcome {
 
 pub struct Runtime {
     context: ManuallyDrop<Box<Context>>,
-    released_roots: Rc<RefCell<Vec<usize>>>,
     native_extensions: Vec<NativeExtension>,
     shutdown_started: bool,
 }
@@ -32,7 +31,6 @@ impl Runtime {
     pub fn new() -> Self {
         Self {
             context: ManuallyDrop::new(Box::new(Context::new())),
-            released_roots: Rc::new(RefCell::new(Vec::new())),
             native_extensions: Vec::new(),
             shutdown_started: false,
         }
@@ -116,14 +114,13 @@ impl Runtime {
     pub fn root(&mut self, value: Data) -> RootedValue {
         self.assert_running();
         self.flush_released_roots();
-        let index = self.context.add_external_root(value);
-        RootedValue {
-            inner: Rc::new(RootInner {
-                context_id: self.context.instance_id(),
-                index,
-                released_roots: Rc::downgrade(&self.released_roots),
-            }),
-        }
+        self.context.root_value_unchecked(value)
+    }
+
+    /// Validate runtime identity and retainability before retaining a host value.
+    pub fn try_root(&mut self, value: Data) -> Result<RootedValue, RuntimeError> {
+        self.ensure_running()?;
+        self.context.root_value(value)
     }
 
     pub fn root_callback(&mut self, value: Data) -> Result<CallbackHandle, RuntimeError> {
@@ -133,7 +130,7 @@ impl Runtime {
             )));
         }
         Ok(CallbackHandle {
-            root: self.root(value),
+            root: self.try_root(value)?,
         })
     }
 
@@ -159,9 +156,7 @@ impl Runtime {
     }
 
     fn flush_released_roots(&mut self) {
-        for index in self.released_roots.borrow_mut().drain(..) {
-            self.context.remove_external_root(index);
-        }
+        self.context.flush_released_roots();
     }
 
     fn ensure_running(&self) -> Result<(), RuntimeError> {
@@ -213,15 +208,31 @@ impl Drop for RootInner {
 }
 
 impl RootedValue {
+    pub(crate) fn new(
+        context_id: u64,
+        index: usize,
+        released_roots: &Rc<RefCell<Vec<usize>>>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(RootInner {
+                context_id,
+                index,
+                released_roots: Rc::downgrade(released_roots),
+            }),
+        }
+    }
+
     pub fn get(&self, context: &Context) -> Result<Data, RuntimeError> {
         if context.instance_id() != self.inner.context_id {
             return Err(RuntimeError::Other(
                 "Rooted value belongs to a different runtime".to_string(),
             ));
         }
-        context.external_root(self.inner.index).ok_or_else(|| {
+        let value = context.external_root(self.inner.index).ok_or_else(|| {
             RuntimeError::Other("Rooted value has already been released".to_string())
-        })
+        })?;
+        context.validate_reference_graph(&value, false)?;
+        Ok(value)
     }
 }
 

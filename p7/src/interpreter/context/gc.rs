@@ -13,6 +13,7 @@ impl Context {
     /// (in Rust locals or anywhere else GC can't reach) fails fast on
     /// dereference instead of silently aliasing the slot's next occupant.
     pub fn collect_garbage(&mut self) -> Result<(), RuntimeError> {
+        self.flush_released_roots();
         // Mark phase: identify all reachable boxes
         let mut marked = HashSet::new();
         self.mark_reachable(&mut marked);

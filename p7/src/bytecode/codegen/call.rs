@@ -789,6 +789,7 @@ impl Generator {
         if let Some(intrinsic_name) = &function_def.intrinsic_name {
             let string_id = self.add_string_constant(intrinsic_name);
             self.builder.call_host_function(string_id);
+            self.normalize_retained_result(&ret_type);
         } else {
             self.builder.call(symbol_id);
         }
@@ -1256,6 +1257,7 @@ impl Generator {
             // For intrinsic functions, use InvokeHost with the intrinsic name
             let string_id = self.add_string_constant(intrinsic_name);
             self.builder.call_host_function(string_id);
+            self.normalize_retained_result(&ret_type);
         } else {
             // For non-intrinsic functions, emit CallExternal instruction
             // Store module path and function name in string constants for runtime resolution
@@ -2731,6 +2733,7 @@ impl Generator {
             // For intrinsic functions, use InvokeHost instead of Call
             let string_id = self.add_string_constant(intrinsic_name);
             self.builder.call_host_function(string_id);
+            self.normalize_retained_result(&function_def.return_type);
         } else {
             // For regular functions, use Call
             self.builder.call(symbol_id);
@@ -2871,6 +2874,7 @@ impl Generator {
         if let Some(intrinsic_name) = &mono_def.intrinsic_name {
             let string_id = self.add_string_constant(intrinsic_name);
             self.builder.call_host_function(string_id);
+            self.normalize_retained_result(&mono_def.return_type);
         } else {
             let _ = symbol_id;
             self.builder.call(mono_symbol_id);

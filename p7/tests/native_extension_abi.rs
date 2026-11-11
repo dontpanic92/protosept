@@ -555,6 +555,35 @@ unsafe extern "C" fn read_foreign_callback(
     unsafe { ((*api).make_int)(api, handle, output) }
 }
 
+unsafe extern "C" fn make_owned_foreign_callback(
+    _userdata: *mut c_void,
+    api: *const P7CallApi,
+    _args: *const P7Value,
+    _arg_count: usize,
+    output: *mut P7Value,
+) -> P7Status {
+    let tag = b"abi.Widget";
+    unsafe { ((*api).make_foreign_owned)(api, tag.as_ptr(), tag.len(), 42, output) }
+}
+
+unsafe extern "C" fn owned_foreign_init(api: *const P7HostApi) -> P7Status {
+    let status = unsafe { foreign_init(api) };
+    if status != P7Status::Ok {
+        return status;
+    }
+    unsafe {
+        register(
+            api,
+            "abi.make_owned",
+            &[],
+            Some(P7NativeType::Foreign),
+            make_owned_foreign_callback,
+            std::ptr::null_mut(),
+            None,
+        )
+    }
+}
+
 unsafe extern "C" fn foreign_init(api: *const P7HostApi) -> P7Status {
     let type_tag = CString::new("abi.Widget").expect("type tag");
     let status = unsafe {
@@ -750,6 +779,91 @@ fn call_count() -> int {
     ));
     assert_eq!(unsafe { release(runtime_ptr, token) }, P7Status::Ok);
     assert_eq!(unsafe { invoke(runtime_ptr, token) }, P7Status::Error);
+}
+
+#[test]
+fn c_callback_roots_projected_owner_across_replacement_and_gc() {
+    let _guard = ROOTED_CALLBACK_TEST_LOCK
+        .lock()
+        .expect("callback test lock");
+    *ROOTED_CALLBACK_TOKEN.lock().expect("callback token lock") = 0;
+    let mut runtime = Runtime::new();
+    runtime
+        .register_native_extension(rooted_callback_init)
+        .unwrap();
+    runtime.load_module(compile(
+        "@intrinsic(name=\"abi.retain_callback\") fn retain_callback(callback: fn());
+         @intrinsic(name=\"host.report\") fn report(value: int);
+         struct Owner(pub value: int);
+         fn install() -> fn() -> unit {
+             let owner = &Owner(1);
+             let field = &owner.value;
+             retain_callback(() => report(*field));
+             () => { *owner = Owner(42); }
+         }",
+    ));
+    let observed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let callback_observed = observed.clone();
+    runtime.register_native_function(
+        "host.report",
+        p7::interpreter::native::NativeSignature::new(
+            vec![p7::interpreter::native::NativeType::Int],
+            None,
+        ),
+        move |_, args| {
+            let Data::Int(value) = args[0] else {
+                panic!("value")
+            };
+            callback_observed.set(value);
+            Ok(None)
+        },
+    );
+    let CallOutcome::Returned(Some(replace)) = runtime.call("install", vec![]).unwrap() else {
+        panic!("replace closure");
+    };
+    runtime
+        .context_mut()
+        .call_closure_void(&replace, vec![])
+        .unwrap();
+    runtime.context_mut().collect_garbage().unwrap();
+    let token = *ROOTED_CALLBACK_TOKEN.lock().unwrap();
+    let runtime_ptr = *ROOTED_CALLBACK_RUNTIME.lock().unwrap() as *mut c_void;
+    let invoke = ROOTED_CALLBACK_INVOKE.lock().unwrap().unwrap();
+    let release = ROOTED_CALLBACK_RELEASE.lock().unwrap().unwrap();
+    assert_eq!(unsafe { invoke(runtime_ptr, token) }, P7Status::Ok);
+    assert_eq!(observed.get(), 42);
+    assert_eq!(unsafe { release(runtime_ptr, token) }, P7Status::Ok);
+    runtime.context_mut().collect_garbage().unwrap();
+    assert_eq!(runtime.context().box_heap.live_count(), 0);
+    assert_eq!(unsafe { invoke(runtime_ptr, token) }, P7Status::Error);
+}
+
+#[test]
+fn c_owned_foreign_constructor_exposes_managed_result_without_abi_change() {
+    let mut runtime = Runtime::new();
+    runtime
+        .register_native_extension(owned_foreign_init)
+        .unwrap();
+    runtime.load_module(compile(
+        "@foreign(type_tag=\"abi.Widget\", dispatcher=\"abi.unused\") proto Widget {}
+         @intrinsic(name=\"abi.make_owned\") fn make_owned() -> &Widget;
+         @intrinsic(name=\"abi.read_foreign\") fn read_foreign(value: &Widget) -> int;
+         fn make() -> &Widget { make_owned() }
+         fn read(value: &Widget) -> int { read_foreign(value) }",
+    ));
+    let CallOutcome::Returned(Some(value)) = runtime.call("make", vec![]).unwrap() else {
+        panic!("managed result");
+    };
+    assert!(matches!(value, Data::ManagedReference { .. }));
+    let root = runtime.try_root(value.clone()).unwrap();
+    runtime.context_mut().collect_garbage().unwrap();
+    assert!(matches!(
+        runtime.call("read", vec![value]).unwrap(),
+        CallOutcome::Returned(Some(Data::Int(42)))
+    ));
+    drop(root);
+    runtime.context_mut().collect_garbage().unwrap();
+    assert_eq!(runtime.context().box_heap.live_count(), 0);
 }
 
 #[test]

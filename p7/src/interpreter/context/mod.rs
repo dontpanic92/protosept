@@ -11,6 +11,7 @@ static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[macro_use]
 mod data;
 mod box_heap;
+mod bridge;
 mod execution;
 pub use execution::encode_return_ty;
 mod gc;
@@ -18,6 +19,7 @@ mod location;
 mod modules;
 
 pub use box_heap::BoxHeap;
+pub use bridge::ProtocolValue;
 pub use data::*;
 pub use location::ManagedLocation;
 
@@ -100,6 +102,7 @@ pub struct Context {
     // Host-owned values that must survive GC compaction. These are used by
     // embedding runtimes that keep script state between calls.
     external_roots: Vec<Option<Data>>,
+    released_roots: Rc<std::cell::RefCell<Vec<usize>>>,
     // Arguments and callback results held in Rust locals during host calls.
     host_invocation_roots: Vec<Vec<usize>>,
     collection_guards: Vec<std::rc::Weak<std::cell::RefCell<location::ElementGuard>>>,
@@ -162,6 +165,7 @@ impl Context {
             foreign_tag_bases: HashMap::new(),
             foreign_handles: HashMap::new(),
             external_roots: Vec::new(),
+            released_roots: Rc::new(std::cell::RefCell::new(Vec::new())),
             collection_guards: Vec::new(),
             host_invocation_roots: Vec::new(),
             native_callback_roots: HashMap::new(),
@@ -235,6 +239,7 @@ impl Context {
                 "Only closures can be retained as native callbacks".to_string(),
             ));
         }
+        self.validate_reference_graph(&callback, false)?;
         let token = self.next_native_callback_token;
         self.next_native_callback_token = self
             .next_native_callback_token

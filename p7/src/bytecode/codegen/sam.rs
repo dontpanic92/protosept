@@ -1,6 +1,6 @@
 //! SAM (Single Abstract Method) coercion for closures (L2).
 //!
-//! When a closure literal appears at an expected-type site `box<F>` where
+//! When a closure literal appears at an expected-type site `box<F>` or `&F` where
 //! `F` is an object proto with exactly one abstract method whose signature
 //! matches the closure (ignoring the leading `self: ref<F>` parameter),
 //! the closure elaborates to an anonymous `struct[F]` with the closure's

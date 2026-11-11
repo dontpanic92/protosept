@@ -3536,7 +3536,7 @@ Host calls a named Protosept function with arguments and receives one of:
 - Threw(enum_value) if a `throw` escapes
 - Trapped(panic) if a TRAP occurs
 
-[[TODO]] specify concrete embedding API.
+The implemented Rust/native bridge contract is specified in `embedding-api.md`.
 
 ### 17.2 Calling host functions from p7
 
@@ -3544,20 +3544,29 @@ Host may register functions callable by p7.
 
 Interop requirements:
 - `?T` maps to/from host null.
-- `ref<T>` MUST NOT cross the boundary.
-- `box<T>` is the primary mechanism for passing identity/mutable objects across the boundary.
-- `box<P>` (proto boxes) is the mechanism for dynamic dispatch across the boundary (§18).
+- `ref<T>` / `refmut<T>` MUST NOT be retained after a call; a synchronous
+  host call may use an explicitly scoped view for its duration.
+- `&T` passes shared mutable identity without requiring a box in the public API.
+  Safe foreign references require a valid owning token/carrier, never an
+  unowned pointer.
+- `&P` supports dynamic dispatch across the boundary (§18), retaining the
+  original owner and any fixed-field projection. Existing `box<T>` / `box<P>`
+  APIs remain supported.
 
 ### 17.3 Ownership rules
 
 - Passing a value type follows move/copy rules.
-- Passing `box<T>` or `ref<T>` passes/copies the handle/view per §6.
+- Passing `&T` or `box<T>` copies the handle per §6; it does not copy the target.
+- Host retention after call return requires an explicit root/handle lifecycle.
+  Calls through retained projections resolve the current owner rather than a
+  cached value or native pointer.
 
 ### 17.4 Generics and interop
 
 Generics are compile-time only (monomorphization). Exported host entrypoints MUST be monomorphic.
 
-Runtime polymorphism for interop is via proto boxes (`box<P>`).
+Runtime polymorphism for interop is via managed proto references (`&P`) or
+existing proto boxes (`box<P>`).
 
 ---
 
@@ -3572,21 +3581,21 @@ A type `T` satisfies a proto `P` if `T` provides methods matching every required
 ### 18.2 Proto categories
 
 Protos are categorized as:
-- **Object proto**: eligible for runtime dispatch via `box<P>` and `ref<P>`.
+- **Object proto**: eligible for runtime dispatch via `&P`, `box<P>` and scoped views.
 - **Static proto**: compile-time only; not eligible for runtime dispatch.
 
 **Inference rule (object safety):**
 
 A proto is an **object proto** iff all its methods are object-safe:
 - `Self` MUST NOT appear in parameter types or return types except as the receiver.
-- The receiver must be explicit and one of: `ref self` (shorthand for `self: ref<Self>`) or `box self` (shorthand for `self: box<Self>`).
+- The receiver must be explicit: `ref self`, `refmut self`, `self: &Self`, or `box self`.
 - Generic methods in object protos are ERROR in v1.
 
 Otherwise, the proto is a **static proto**.
 
 **Built-in static protos:** `Copy`, `Send`.
 
-**Using static protos in `box<P>` or `ref<P>` is ERROR.**
+**Using static protos in `&P`, `box<P>` or scoped proto views is ERROR.**
 
 Examples:
 ```p7
@@ -3668,10 +3677,11 @@ v1 restrictions:
 There is no plain runtime value of proto type `P`.
 
 Runtime proto handles are:
+- `&P` – retainable shared mutable proto reference
 - `box<P>` – owned proto handle (§18.5)
 - `ref<P>` – borrowed proto handle (§18.4.1)
 
-Static protos MUST NOT appear as `box<P>` or `ref<P>`.
+Static protos MUST NOT appear as runtime proto handles.
 
 Under the managed-reference contract (§7.5), protocol transport must
 retain the original location owner and projection rather than snapshot a struct
@@ -3698,6 +3708,24 @@ redesign the existing protocol storage model.
 - `ref<P>` can call proto methods whose receiver is `ref self`.
 - Calling a proto method with a `box self` receiver on `ref<P>` is ERROR (see §18.7).
 
+
+#### 18.4.2 Managed proto references: `&P`
+
+`&T` and `box<T>` may convert to `&P` without copying or allocating a new
+referent. Implicit conversion requires declared conformance to `P`; explicit
+`as &P` also permits structural conformance, following the existing proto-cast
+rules. Conversion preserves slot/projection identity, dynamic dispatch metadata
+and ownership. It does not allow scoped views to escape or escalate.
+
+A closure literal at an expected `&P` site may elaborate to a SAM implementation
+using an internal owned cell. The public signature need not expose `box<P>`.
+Captured values still obey §9.7.3. Bare values do not implicitly gain managed
+storage at an `&P` site: write `&Point(...)` for fresh storage or `&place` for an
+existing mutable location.
+
+There is no `&P -> box<P>` recovery cast. A method that specifically declares
+`box self` still requires a box; use retained or scoped receiver capabilities
+for ordinary managed-reference APIs.
 
 ### 18.5 Converting `box<T>` to `box<P>`
 
@@ -3899,7 +3927,7 @@ struct `__ForeignCarrier_F`. The carrier:
 - exposes one host-method symbol per inherited or directly declared proto
   method.
 
-A `box<F>` whose payload is a foreign cell carries the carrier's
+A `box<F>` or `&F` whose payload is a foreign cell carries the carrier's
 `concrete_type_id`, so dynamic dispatch through the existing
 `CallProtoMethod` machinery routes to the carrier's vtable entries and
 from there to the proto's host dispatcher.
@@ -3918,7 +3946,7 @@ return_ty   : array      // encoded HostReturnTy tree
 aN
 ...
 a1
-recv        : box<F>     // ProtoBoxRef carrying the foreign cell
+recv        : &F or box<F> // original managed reference or legacy owned carrier
 ```
 
 The dispatcher pops these values, performs the host-side operation, and
@@ -3931,6 +3959,10 @@ A single dispatcher MAY serve many foreign protos. The explicit
 inspecting the receiver's contents. `uuid`, when present, is retained as
 runtime metadata for host dispatchers that need interface identity, such
 as COM `QueryInterface`.
+`Context::foreign_method_argument_count(type_tag, vtable_slot)` reflects the
+explicit argument count, excluding self, so dispatchers need not search the
+stack for a receiver by its runtime type. Argument-tag reflection is described
+in `embedding-api.md`. This adds no stack metadata or native ABI fields.
 
 The encoded `return_ty` starts with an integer tag. Current runtime tags
 are `0` = void, `1` = int, `2` = float, `3` = string, `4` = foreign
@@ -3943,7 +3975,7 @@ are `0` = void, `1` = int, `2` = float, `3` = string, `4` = foreign
 A foreign cell holds an opaque host-supplied `i64` handle plus the
 proto's `type_tag` and an *ownership* flag:
 
-- An owned cell (`box<F>`) fires the proto's declared `finalizer`, if
+- An owned cell (reachable through `box<F>` or `&F`) fires the proto's declared `finalizer`, if
   any, exactly once when the box is collected.
 - A borrowed cell (`ref<F>`) does not fire the finalizer.
 
@@ -3972,10 +4004,12 @@ registration wins over module discovery, including an explicit `None`.
 #### 18.10.5 Construction
 
 A script CANNOT construct a foreign value directly. Foreign values
-enter the runtime only via host functions whose return type is `box<F>`
-or `ref<F>` for some foreign `F`; such host functions use
-`Context::push_foreign(type_tag, handle)` to allocate and stamp the
-carrier.
+enter the runtime through owning host constructors. An ordinary constructor
+may return `&F`; the existing `Context::alloc_foreign` / `push_foreign` and C
+`make_foreign_owned` create and stamp an owned carrier internally, normalized
+without reboxing for a retained result. `box<F>` constructors remain supported.
+Returned scoped `ref<F>` / `refmut<F>` views are forbidden. Borrowed foreign
+inputs cannot be promoted to safe retained references.
 
 #### 18.10.6 Reentrancy and cycles
 

@@ -123,6 +123,13 @@ pub(crate) fn stack_adapter(
         }
 
         let output = callback(context, &args)?;
+        let output = if matches!(signature.result, Some(NativeType::ManagedReference)) {
+            output
+                .map(|value| context.retain_reference(&value))
+                .transpose()?
+        } else {
+            output
+        };
         match (&signature.result, output) {
             (None, None) => Ok(()),
             (None, Some(value)) => Err(RuntimeError::Other(format!(
