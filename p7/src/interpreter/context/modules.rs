@@ -1,11 +1,84 @@
 use crate::bytecode::{Instruction, Module, ResolvedExternalCall, ResolvedExternalVar};
 use crate::errors::RuntimeError;
+use std::collections::BTreeSet;
 
 use super::Context;
 use super::ForeignCarrierMethod;
 use super::data::{Data, StackFrame};
 
 impl Context {
+    pub fn load_flat_artifact(
+        &mut self,
+        mut artifact: crate::artifact::FlatArtifact,
+    ) -> Result<(), RuntimeError> {
+        artifact
+            .validate()
+            .map_err(|error| RuntimeError::Other(error.to_string()))?;
+        let base_index = self.modules.len();
+        let root_module_id = artifact.root_module_id as usize;
+        let dependencies = artifact
+            .modules
+            .iter()
+            .map(|entry| {
+                entry
+                    .dependencies
+                    .iter()
+                    .map(|dependency| dependency.module_id as usize)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        for (artifact_index, entry) in artifact.modules.into_iter().enumerate() {
+            let module_index = base_index + artifact_index;
+            self.build_vtable(module_index, &entry.module);
+            self.discover_foreign_proto_relations(&entry.module);
+            self.discover_foreign_carriers(module_index, &entry.module);
+            let mut module = entry.module;
+            module.prepare_execution().map_err(|error| {
+                RuntimeError::Other(format!(
+                    "cannot prepare module {:?}: {error}",
+                    entry.module_path
+                ))
+            })?;
+            let var_count = module.module_var_count as usize;
+            self.modules.push(module);
+            self.module_vars.push(vec![Data::Int(0); var_count]);
+            if artifact_index != root_module_id {
+                self.imported_modules
+                    .insert(entry.module_path, module_index);
+            }
+        }
+
+        for module_index in base_index..self.modules.len() {
+            self.resolve_external_lookups(module_index)?;
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut init_order = Vec::new();
+        fn postorder(
+            module_id: usize,
+            dependencies: &[Vec<usize>],
+            visited: &mut BTreeSet<usize>,
+            order: &mut Vec<usize>,
+        ) {
+            if !visited.insert(module_id) {
+                return;
+            }
+            for &dependency in &dependencies[module_id] {
+                postorder(dependency, dependencies, visited, order);
+            }
+            order.push(module_id);
+        }
+        postorder(root_module_id, &dependencies, &mut visited, &mut init_order);
+        for artifact_index in init_order {
+            let module_index = base_index + artifact_index;
+            if let Some(address) = self.modules[module_index].module_init_address {
+                self.run_module_init(module_index, address as usize);
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_module(&mut self, mut module: Module) {
         // Push the main module first to ensure it's at index 0
         let module_idx_for_foreign = self.modules.len();

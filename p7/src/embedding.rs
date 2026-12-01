@@ -47,8 +47,10 @@ impl Runtime {
     ) -> Result<(), crate::artifact::ArtifactError> {
         self.ensure_running()
             .map_err(|error| crate::artifact::ArtifactError::Validate(error.to_string()))?;
-        let module = Module::from_artifact_bytes(bytes)?;
-        self.context.load_module(module);
+        let artifact = crate::artifact::decode_flat(bytes)?;
+        self.context
+            .load_flat_artifact(artifact)
+            .map_err(|error| crate::artifact::ArtifactError::Validate(error.to_string()))?;
         Ok(())
     }
 
