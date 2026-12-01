@@ -41,6 +41,17 @@ impl Runtime {
         self.context.load_module(module);
     }
 
+    pub fn load_artifact_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), crate::artifact::ArtifactError> {
+        self.ensure_running()
+            .map_err(|error| crate::artifact::ArtifactError::Validate(error.to_string()))?;
+        let module = Module::from_artifact_bytes(bytes)?;
+        self.context.load_module(module);
+        Ok(())
+    }
+
     pub fn set_script_dir(&mut self, script_dir: Option<String>) {
         self.assert_running();
         self.context.set_script_dir(script_dir);

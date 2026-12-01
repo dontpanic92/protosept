@@ -237,8 +237,9 @@ fn build_project(path: &Path) -> Result<PathBuf, String> {
         "{}-{}.p7bc",
         package.manifest.package.name, package.manifest.package.version
     ));
-    let bytes =
-        bincode::serialize(&module).map_err(|error| format!("Cannot encode bytecode: {error}"))?;
+    let bytes = module
+        .to_artifact_bytes()
+        .map_err(|error| format!("Cannot encode bytecode: {error}"))?;
     fs::write(&artifact, bytes)
         .map_err(|error| format!("Cannot write '{}': {error}", artifact.display()))?;
     Ok(artifact)

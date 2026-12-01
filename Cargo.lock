@@ -914,6 +914,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "serde",
+ "sha2",
 ]
 
 [[package]]
@@ -921,7 +922,6 @@ name = "p7-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bincode",
  "directories",
  "flate2",
  "p7",

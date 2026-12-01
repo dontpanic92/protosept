@@ -742,7 +742,9 @@ impl Generator {
             module_var_count,
             module_init_address,
             module_variables: self.module_variables.clone(),
-            generic_instantiations: std::mem::take(&mut self.generic_instantiations),
+            generic_instantiations: std::mem::take(&mut self.generic_instantiations)
+                .into_iter()
+                .collect(),
             decoded_instructions: Vec::new(),
             byte_to_instruction: std::collections::HashMap::new(),
             instruction_to_byte: Vec::new(),

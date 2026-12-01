@@ -1,7 +1,7 @@
 pub mod builder;
 pub mod codegen;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -353,7 +353,7 @@ pub struct Module {
     pub functions: Vec<crate::semantic::Function>,
     pub types: Vec<crate::semantic::TypeDefinition>,
     pub string_constants: Vec<String>,
-    pub imported_modules: std::collections::HashMap<String, Box<Module>>,
+    pub imported_modules: BTreeMap<String, Box<Module>>,
     /// Number of module-level variables (thread-local bindings)
     pub module_var_count: u32,
     /// Bytecode address where module-level init code begins (None if no init code)
@@ -367,7 +367,7 @@ pub struct Module {
     /// that declares it, so the importer requests an instantiation here rather
     /// than regenerating the body in its own scope.
     #[serde(default)]
-    pub generic_instantiations: HashMap<String, String>,
+    pub generic_instantiations: BTreeMap<String, String>,
     /// Runtime-only decoded instruction cache. Not serialized; rebuilt before execution.
     #[serde(skip)]
     pub decoded_instructions: Vec<Instruction>,
@@ -411,8 +411,30 @@ impl Module {
         bincode::serialize(self).expect("Module serialization failed")
     }
 
+    pub fn to_artifact_bytes(&self) -> Result<Vec<u8>, crate::artifact::ArtifactError> {
+        crate::artifact::encode(self)
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         bincode::deserialize(bytes).map_err(|e| format!("Module deserialization failed: {e}"))
+    }
+
+    pub fn from_artifact_bytes(bytes: &[u8]) -> Result<Self, crate::artifact::ArtifactError> {
+        crate::artifact::decode(bytes)
+    }
+
+    pub fn validate_for_execution(&mut self) -> Result<(), String> {
+        self.prepare_execution()?;
+        if let Some(address) = self.module_init_address {
+            self.bytecode_address_to_instruction_index(address)
+                .ok_or_else(|| {
+                    format!("module init address {address} is not an instruction boundary")
+                })?;
+        }
+        for imported in self.imported_modules.values_mut() {
+            imported.validate_for_execution()?;
+        }
+        Ok(())
     }
 
     pub fn prepare_execution(&mut self) -> Result<(), String> {

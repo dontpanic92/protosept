@@ -1,4 +1,7 @@
-use std::{collections::HashMap, fmt::Debug};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Debug,
+};
 
 use crate::intern::InternedString;
 
@@ -121,7 +124,7 @@ pub struct Symbol {
     pub name: InternedString,
     pub qualified_name: InternedString,
     pub kind: SymbolKind,
-    pub children: HashMap<InternedString, SymbolId>,
+    pub children: BTreeMap<InternedString, SymbolId>,
 }
 
 impl Symbol {
@@ -130,7 +133,7 @@ impl Symbol {
             name,
             qualified_name,
             kind,
-            children: HashMap::new(),
+            children: BTreeMap::new(),
         }
     }
 

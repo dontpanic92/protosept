@@ -24,6 +24,21 @@ the runtime remains usable for subsequent calls.
 `Returned(None)` currently represents a unit return because the interpreter
 does not have a dedicated runtime `unit` value.
 
+## Precompiled modules
+
+Build tools can serialize a compiled `Module` with
+`Module::to_artifact_bytes()`. The resulting `.p7bc` artifact contains a
+versioned header, payload length, SHA-256 checksum, and the complete imported
+module graph. Map-bearing serialized structures use stable ordering so
+rebuilding the same source produces deterministic bytes.
+
+Hosts load artifacts with `Runtime::load_artifact_bytes` or
+`Module::from_artifact_bytes`, which reject unsupported format versions,
+corruption, trailing bytes, oversized inputs, and invalid bytecode before the
+module is executed. `p7 build` emits this format. `Module::to_bytes` and
+`Module::from_bytes` remain low-level raw-serialization compatibility helpers;
+new embedding integrations should use the versioned artifact API.
+
 ## Typed native functions
 
 Native functions are registered with a monomorphic `NativeSignature`:
