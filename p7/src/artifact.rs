@@ -8,7 +8,7 @@ use crate::bytecode::Module;
 
 const MAGIC: &[u8; 8] = b"P7BCODE1";
 const HEADER_LEN: usize = MAGIC.len() + 4 + 8 + 32;
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 pub const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,13 +19,13 @@ pub struct ArtifactHeader {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModuleDependency {
-    pub module_path: String,
+    pub module_path_id: u32,
     pub module_id: u32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FlatModule {
-    pub module_path: String,
+    pub module_path_id: u32,
     pub module: Module,
     pub dependencies: Vec<ModuleDependency>,
 }
@@ -33,11 +33,33 @@ pub struct FlatModule {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FlatArtifact {
     pub root_module_id: u32,
+    pub strings: Vec<String>,
     pub modules: Vec<FlatModule>,
 }
 
 impl FlatArtifact {
-    pub fn to_module(mut self) -> Result<Module, ArtifactError> {
+    pub fn module_path(&self, module_id: usize) -> Result<&str, ArtifactError> {
+        let entry = self
+            .modules
+            .get(module_id)
+            .ok_or_else(|| ArtifactError::Validate("module id is out of bounds".to_string()))?;
+        self.strings
+            .get(entry.module_path_id as usize)
+            .map(String::as_str)
+            .ok_or_else(|| ArtifactError::Validate("module string id is out of bounds".to_string()))
+    }
+
+    pub fn restore_module(&self, module_id: usize) -> Result<Module, ArtifactError> {
+        let entry = self
+            .modules
+            .get(module_id)
+            .ok_or_else(|| ArtifactError::Validate("module id is out of bounds".to_string()))?;
+        let mut module = entry.module.clone();
+        restore_module_strings(&mut module, &self.strings)?;
+        Ok(module)
+    }
+
+    pub fn to_module(self) -> Result<Module, ArtifactError> {
         self.validate()?;
         fn materialize(
             flat: &FlatArtifact,
@@ -55,9 +77,13 @@ impl FlatArtifact {
             }
             let entry = &flat.modules[module_id as usize];
             let mut module = entry.module.clone();
+            restore_module_strings(&mut module, &flat.strings)?;
             for dependency in &entry.dependencies {
                 module.imported_modules.insert(
-                    dependency.module_path.clone(),
+                    flat.strings
+                        .get(dependency.module_path_id as usize)
+                        .ok_or_else(|| ArtifactError::Validate("invalid string id".to_string()))?
+                        .clone(),
                     Box::new(materialize(flat, dependency.module_id, active, memo)?),
                 );
             }
@@ -74,7 +100,7 @@ impl FlatArtifact {
         )
     }
 
-    pub fn validate(&mut self) -> Result<(), ArtifactError> {
+    pub fn validate(&self) -> Result<(), ArtifactError> {
         if self.modules.is_empty() {
             return Err(ArtifactError::Validate(
                 "artifact contains no modules".to_string(),
@@ -89,24 +115,42 @@ impl FlatArtifact {
         let module_paths = self
             .modules
             .iter()
-            .map(|entry| entry.module_path.clone())
+            .map(|entry| {
+                self.strings
+                    .get(entry.module_path_id as usize)
+                    .map(String::as_str)
+            })
             .collect::<Vec<_>>();
         let mut paths = BTreeSet::new();
-        for entry in &mut self.modules {
-            if entry.module_path.is_empty() || !paths.insert(entry.module_path.clone()) {
+        let mut unique_strings = BTreeSet::new();
+        for string in &self.strings {
+            if !unique_strings.insert(string.as_str()) {
+                return Err(ArtifactError::Validate(format!(
+                    "global string table contains duplicate {:?}",
+                    string
+                )));
+            }
+        }
+        for (module_id, entry) in self.modules.iter().enumerate() {
+            let Some(module_path) = self.strings.get(entry.module_path_id as usize) else {
+                return Err(ArtifactError::Validate(
+                    "module path string id is out of bounds".to_string(),
+                ));
+            };
+            if module_path.is_empty() || !paths.insert(module_path.as_str()) {
                 return Err(ArtifactError::Validate(format!(
                     "duplicate or empty module path {:?}",
-                    entry.module_path
+                    module_path
                 )));
             }
             if !entry.module.imported_modules.is_empty() {
                 return Err(ArtifactError::Validate(format!(
                     "module {:?} contains a nested import graph",
-                    entry.module_path
+                    module_path
                 )));
             }
-            entry
-                .module
+            let mut restored = self.restore_module(module_id)?;
+            restored
                 .validate_for_execution()
                 .map_err(ArtifactError::Validate)?;
             let mut dependencies = BTreeSet::new();
@@ -114,21 +158,34 @@ impl FlatArtifact {
                 if dependency.module_id as usize >= module_count {
                     return Err(ArtifactError::Validate(format!(
                         "dependency {:?} in {:?} is out of bounds",
-                        dependency.module_path, entry.module_path
+                        self.strings
+                            .get(dependency.module_path_id as usize)
+                            .map(String::as_str)
+                            .unwrap_or("<invalid string id>"),
+                        module_path
                     )));
                 }
-                if module_paths[dependency.module_id as usize] != dependency.module_path {
+                let dependency_path = self
+                    .strings
+                    .get(dependency.module_path_id as usize)
+                    .ok_or_else(|| {
+                        ArtifactError::Validate(
+                            "dependency module path string id is out of bounds".to_string(),
+                        )
+                    })?;
+                if module_paths[dependency.module_id as usize] != Some(dependency_path.as_str()) {
                     return Err(ArtifactError::Validate(format!(
                         "dependency {:?} in {:?} targets module {:?}",
-                        dependency.module_path,
-                        entry.module_path,
+                        dependency_path,
+                        module_path,
                         module_paths[dependency.module_id as usize]
+                            .unwrap_or("<invalid string id>")
                     )));
                 }
-                if !dependencies.insert(dependency.module_path.as_str()) {
+                if !dependencies.insert(dependency_path.as_str()) {
                     return Err(ArtifactError::Validate(format!(
                         "duplicate dependency {:?} in {:?}",
-                        dependency.module_path, entry.module_path
+                        dependency_path, module_path
                     )));
                 }
             }
@@ -216,6 +273,7 @@ pub fn encode(module: &Module) -> Result<Vec<u8>, ArtifactError> {
     let root_module_id = builder.add(&root_path, module)?;
     let artifact = FlatArtifact {
         root_module_id,
+        strings: builder.strings,
         modules: builder.modules,
     };
     encode_flat(&artifact)
@@ -268,7 +326,7 @@ pub fn decode_flat(bytes: &[u8]) -> Result<FlatArtifact, ArtifactError> {
         .with_fixint_encoding()
         .with_limit(MAX_ARTIFACT_BYTES as u64)
         .reject_trailing_bytes();
-    let mut artifact: FlatArtifact = options
+    let artifact: FlatArtifact = options
         .deserialize(payload)
         .map_err(|error| ArtifactError::Decode(error.to_string()))?;
     artifact.validate()?;
@@ -330,6 +388,8 @@ pub fn inspect(bytes: &[u8]) -> Result<(ArtifactHeader, &[u8]), ArtifactError> {
 
 #[derive(Default)]
 struct FlatBuilder {
+    strings: Vec<String>,
+    string_ids: BTreeMap<String, u32>,
     modules: Vec<FlatModule>,
     ids: BTreeMap<String, u32>,
     fingerprints: BTreeMap<String, Vec<u8>>,
@@ -340,6 +400,8 @@ impl FlatBuilder {
     fn add(&mut self, module_path: &str, module: &Module) -> Result<u32, ArtifactError> {
         let mut stripped = module.clone();
         let imports = std::mem::take(&mut stripped.imported_modules);
+        let mut intern = |value: &str| Ok(format!("\0{}", self.intern(value)));
+        rewrite_module_strings(&mut stripped, &mut intern)?;
         let fingerprint = stripped.to_bytes();
         if let Some(existing) = self.ids.get(module_path) {
             if self.fingerprints.get(module_path) != Some(&fingerprint) {
@@ -356,24 +418,208 @@ impl FlatBuilder {
             )));
         }
         let module_id = self.modules.len() as u32;
+        let module_path_id = self.intern(module_path);
         self.ids.insert(module_path.to_string(), module_id);
         self.fingerprints
             .insert(module_path.to_string(), fingerprint);
         self.modules.push(FlatModule {
-            module_path: module_path.to_string(),
+            module_path_id,
             module: stripped,
             dependencies: Vec::new(),
         });
         let mut dependencies = Vec::new();
         for (path, imported) in imports {
             dependencies.push(ModuleDependency {
-                module_path: path.clone(),
+                module_path_id: self.intern(&path),
                 module_id: self.add(&path, &imported)?,
             });
         }
         self.modules[module_id as usize].dependencies = dependencies;
         self.active.remove(module_path);
         Ok(module_id)
+    }
+
+    fn intern(&mut self, value: &str) -> u32 {
+        if let Some(id) = self.string_ids.get(value) {
+            return *id;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(value.to_string());
+        self.string_ids.insert(value.to_string(), id);
+        id
+    }
+}
+
+fn rewrite_string(
+    value: &mut String,
+    rewrite: &mut impl FnMut(&str) -> Result<String, ArtifactError>,
+) -> Result<(), ArtifactError> {
+    *value = rewrite(value)?;
+    Ok(())
+}
+
+fn rewrite_interned(
+    value: &mut crate::intern::InternedString,
+    rewrite: &mut impl FnMut(&str) -> Result<String, ArtifactError>,
+) -> Result<(), ArtifactError> {
+    *value = crate::intern::InternedString::from(rewrite(value.as_str())?);
+    Ok(())
+}
+
+fn restore_module_strings(module: &mut Module, strings: &[String]) -> Result<(), ArtifactError> {
+    rewrite_module_strings(module, &mut |value| {
+        let id = value
+            .strip_prefix('\0')
+            .and_then(|id| id.parse::<usize>().ok())
+            .ok_or_else(|| ArtifactError::Validate("invalid string id marker".to_string()))?;
+        strings
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ArtifactError::Validate(format!("string id {id} is out of bounds")))
+    })
+}
+
+fn rewrite_module_strings(
+    module: &mut Module,
+    rewrite: &mut impl FnMut(&str) -> Result<String, ArtifactError>,
+) -> Result<(), ArtifactError> {
+    use crate::semantic::{Constant, SymbolKind, TypeDefinition};
+
+    for value in &mut module.string_constants {
+        rewrite_string(value, rewrite)?;
+    }
+    let old_generic = std::mem::take(&mut module.generic_instantiations);
+    for (mut key, mut value) in old_generic {
+        rewrite_string(&mut key, rewrite)?;
+        rewrite_string(&mut value, rewrite)?;
+        module.generic_instantiations.insert(key, value);
+    }
+    for symbol in &mut module.symbols {
+        rewrite_interned(&mut symbol.name, rewrite)?;
+        rewrite_interned(&mut symbol.qualified_name, rewrite)?;
+        let children = std::mem::take(&mut symbol.children);
+        for (mut name, id) in children {
+            rewrite_interned(&mut name, rewrite)?;
+            symbol.children.insert(name, id);
+        }
+        match &mut symbol.kind {
+            SymbolKind::Constant(Constant::String(value)) => rewrite_interned(value, rewrite)?,
+            SymbolKind::HostMethod {
+                dispatcher_name,
+                method_name,
+                type_tag,
+                return_ty,
+                ..
+            } => {
+                rewrite_interned(dispatcher_name, rewrite)?;
+                rewrite_interned(method_name, rewrite)?;
+                rewrite_interned(type_tag, rewrite)?;
+                rewrite_host_return(return_ty, rewrite)?;
+            }
+            _ => {}
+        }
+    }
+    for function in &mut module.functions {
+        rewrite_interned(&mut function.qualified_name, rewrite)?;
+        for value in &mut function.param_names {
+            rewrite_interned(value, rewrite)?;
+        }
+        for value in function.param_default_thunks.iter_mut().flatten() {
+            rewrite_interned(value, rewrite)?;
+        }
+        if let Some(value) = &mut function.intrinsic_name {
+            rewrite_interned(value, rewrite)?;
+        }
+        for value in &mut function.type_parameters {
+            rewrite_interned(value, rewrite)?;
+        }
+        for bounds in &mut function.type_param_bounds {
+            for value in bounds {
+                rewrite_interned(value, rewrite)?;
+            }
+        }
+    }
+    for definition in &mut module.types {
+        match definition {
+            TypeDefinition::Enum(definition) => {
+                rewrite_interned(&mut definition.qualified_name, rewrite)?;
+                for (value, _) in &mut definition.variants {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for value in &mut definition.type_parameters {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for bounds in &mut definition.type_param_bounds {
+                    for value in bounds {
+                        rewrite_interned(value, rewrite)?;
+                    }
+                }
+                if let Some(value) = &mut definition.source_module {
+                    rewrite_interned(value, rewrite)?;
+                }
+            }
+            TypeDefinition::Struct(definition) => {
+                rewrite_interned(&mut definition.qualified_name, rewrite)?;
+                for (value, _) in &mut definition.fields {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for value in definition.field_default_thunks.iter_mut().flatten() {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for value in &mut definition.type_parameters {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for bounds in &mut definition.type_param_bounds {
+                    for value in bounds {
+                        rewrite_interned(value, rewrite)?;
+                    }
+                }
+                if let Some(value) = &mut definition.source_module {
+                    rewrite_interned(value, rewrite)?;
+                }
+            }
+            TypeDefinition::Proto(definition) => {
+                rewrite_interned(&mut definition.qualified_name, rewrite)?;
+                for (value, _, _) in &mut definition.methods {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for value in &mut definition.type_parameters {
+                    rewrite_interned(value, rewrite)?;
+                }
+                for bounds in &mut definition.type_param_bounds {
+                    for value in bounds {
+                        rewrite_interned(value, rewrite)?;
+                    }
+                }
+                if let Some(value) = &mut definition.foreign_type_tag {
+                    rewrite_interned(value, rewrite)?;
+                }
+                if let Some(value) = &mut definition.foreign_uuid {
+                    rewrite_interned(value, rewrite)?;
+                }
+                if let Some(value) = &mut definition.foreign_finalizer {
+                    rewrite_interned(value, rewrite)?;
+                }
+            }
+        }
+    }
+    for variable in &mut module.module_variables {
+        rewrite_interned(&mut variable.name, rewrite)?;
+    }
+    Ok(())
+}
+
+fn rewrite_host_return(
+    ty: &mut crate::semantic::HostReturnTy,
+    rewrite: &mut impl FnMut(&str) -> Result<String, ArtifactError>,
+) -> Result<(), ArtifactError> {
+    use crate::semantic::HostReturnTy;
+    match ty {
+        HostReturnTy::Foreign { type_tag } => rewrite_interned(type_tag, rewrite),
+        HostReturnTy::Optional(inner) | HostReturnTy::Array(inner) => {
+            rewrite_host_return(inner, rewrite)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -431,7 +677,7 @@ mod tests {
             artifact
                 .modules
                 .iter()
-                .filter(|m| m.module_path == "shared")
+                .filter(|m| artifact.strings[m.module_path_id as usize] == "shared")
                 .count(),
             1
         );

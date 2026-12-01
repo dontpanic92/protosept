@@ -9,7 +9,7 @@ use super::data::{Data, StackFrame};
 impl Context {
     pub fn load_flat_artifact(
         &mut self,
-        mut artifact: crate::artifact::FlatArtifact,
+        artifact: crate::artifact::FlatArtifact,
     ) -> Result<(), RuntimeError> {
         artifact
             .validate()
@@ -28,24 +28,26 @@ impl Context {
             })
             .collect::<Vec<_>>();
 
-        for (artifact_index, entry) in artifact.modules.into_iter().enumerate() {
+        for artifact_index in 0..artifact.modules.len() {
             let module_index = base_index + artifact_index;
-            self.build_vtable(module_index, &entry.module);
-            self.discover_foreign_proto_relations(&entry.module);
-            self.discover_foreign_carriers(module_index, &entry.module);
-            let mut module = entry.module;
+            let module_path = artifact
+                .module_path(artifact_index)
+                .map_err(|error| RuntimeError::Other(error.to_string()))?
+                .to_string();
+            let mut module = artifact
+                .restore_module(artifact_index)
+                .map_err(|error| RuntimeError::Other(error.to_string()))?;
+            self.build_vtable(module_index, &module);
+            self.discover_foreign_proto_relations(&module);
+            self.discover_foreign_carriers(module_index, &module);
             module.prepare_execution().map_err(|error| {
-                RuntimeError::Other(format!(
-                    "cannot prepare module {:?}: {error}",
-                    entry.module_path
-                ))
+                RuntimeError::Other(format!("cannot prepare module {module_path:?}: {error}"))
             })?;
             let var_count = module.module_var_count as usize;
             self.modules.push(module);
             self.module_vars.push(vec![Data::Int(0); var_count]);
             if artifact_index != root_module_id {
-                self.imported_modules
-                    .insert(entry.module_path, module_index);
+                self.imported_modules.insert(module_path, module_index);
             }
         }
 
