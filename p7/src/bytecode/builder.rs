@@ -270,6 +270,10 @@ impl ByteCodeBuilder {
         self.add_instruction(Instruction::InvokeHost(string_index));
     }
 
+    pub fn call_intrinsic(&mut self, intrinsic: crate::bytecode::IntrinsicId) {
+        self.add_instruction(Instruction::CallIntrinsic(intrinsic as u32));
+    }
+
     /// Call an external function from another module.
     /// Both module_path_idx and symbol_name_idx are indices into the string constants table.
     pub fn call_external(&mut self, module_path_idx: u32, symbol_name_idx: u32) {

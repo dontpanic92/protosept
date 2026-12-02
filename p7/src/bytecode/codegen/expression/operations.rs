@@ -771,8 +771,8 @@ impl Generator {
 
         // [base, arr] -> [base, arr, idx] -> [base, old]
         self.builder.ldvar(idx_var);
-        let index_fn = self.add_string_constant("array.index");
-        self.builder.call_host_function(index_fn);
+        self.builder
+            .call_intrinsic(crate::bytecode::IntrinsicId::ArrayIndex);
 
         let desc = format!("element of '{}'", array.get_name());
         self.generate_compound_rhs_and_op(&element_type, rhs, bin_op, op, &desc)?;
@@ -784,13 +784,13 @@ impl Generator {
 
         match target {
             IndexTarget::Boxed => {
-                let string_id = self.add_string_constant("array.set");
-                self.builder.call_host_function(string_id);
+                self.builder
+                    .call_intrinsic(crate::bytecode::IntrinsicId::ArraySet);
                 self.builder.pop();
             }
             IndexTarget::ValueLocal(var_id) => {
-                let string_id = self.add_string_constant("array.set_in_place");
-                self.builder.call_host_function(string_id);
+                self.builder
+                    .call_intrinsic(crate::bytecode::IntrinsicId::ArraySetInPlace);
                 self.builder.stvar(var_id);
             }
         }
@@ -1111,15 +1111,15 @@ impl Generator {
         match target {
             IndexTarget::Boxed => {
                 // Stack: [box_ref, index, elem] — array.set pushes old element.
-                let string_id = self.add_string_constant("array.set");
-                self.builder.call_host_function(string_id);
+                self.builder
+                    .call_intrinsic(crate::bytecode::IntrinsicId::ArraySet);
                 self.builder.pop();
             }
             IndexTarget::ValueLocal(var_id) => {
                 // Stack: [array, index, elem] — set_in_place pushes the modified
                 // array; store it back into the local slot.
-                let string_id = self.add_string_constant("array.set_in_place");
-                self.builder.call_host_function(string_id);
+                self.builder
+                    .call_intrinsic(crate::bytecode::IntrinsicId::ArraySetInPlace);
                 self.builder.stvar(var_id);
             }
         }

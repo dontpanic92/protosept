@@ -1804,8 +1804,12 @@ impl Generator {
         )?;
         self.push_typed_argument_list(ordered, &expected_args, call_line, call_col)?;
 
-        let sid = self.add_string_constant(intrinsic);
-        self.builder.call_host_function(sid);
+        if let Some(intrinsic) = crate::bytecode::IntrinsicId::from_name(intrinsic) {
+            self.builder.call_intrinsic(intrinsic);
+        } else {
+            let sid = self.add_string_constant(intrinsic);
+            self.builder.call_host_function(sid);
+        }
         // The value intrinsic leaves the modified array on top of the stack;
         // store it back into the local slot. Any method result sits below it.
         self.builder.stvar(var_id);

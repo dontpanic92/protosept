@@ -42,15 +42,28 @@ pub fn entry() -> int { let xs = [1,2,3]; xs[0] = 9; xs[0] }
 
 #[test]
 fn let_mut_value_array_push_and_len() {
-    let result = run(r#"
+    let source = r#"
 pub fn entry() -> int {
     let mut xs = [1, 2, 3];
     xs.push(4);
     xs.push(5);
     xs.len()
 }
-"#);
+"#;
+    let result = run(source);
     assert!(matches!(result, Data::Int(5)), "got {:?}", result);
+    let module = compile(source.to_string()).expect("compile");
+    let instructions = p7::bytecode::disassemble(&module.instructions);
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::CallIntrinsic(id)
+            if *id == p7::bytecode::IntrinsicId::ArrayPushValue as u32
+    )));
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::CallIntrinsic(id)
+            if *id == p7::bytecode::IntrinsicId::ArrayLen as u32
+    )));
 }
 
 #[test]
@@ -87,6 +100,30 @@ pub fn entry() -> int { let xs = [1,2,3]; xs.push(4); xs.len() }
 "#,
         "not a mutable place",
     );
+}
+
+#[test]
+fn boxed_array_push_compiles_as_trusted_intrinsic() {
+    let source = r#"
+pub fn entry() -> int {
+    let xs = box([1, 2, 3]);
+    xs.push(4);
+    xs.len()
+}
+"#;
+    assert_eq!(run(source), Data::Int(4));
+    let module = compile(source.to_string()).expect("compile");
+    let instructions = p7::bytecode::disassemble(&module.instructions);
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::CallIntrinsic(id)
+            if *id == p7::bytecode::IntrinsicId::ArrayPush as u32
+    )));
+    assert!(!instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::InvokeHost(index)
+            if module.string_constants[*index as usize] == "array.push"
+    )));
 }
 
 #[test]

@@ -198,9 +198,8 @@ impl Generator {
         // Push element count onto stack
         self.builder.ldi(elements.len() as i64);
 
-        // Call array.new host function
-        let string_id = self.add_string_constant("array.new");
-        self.builder.call_host_function(string_id);
+        self.builder
+            .call_intrinsic(crate::bytecode::IntrinsicId::ArrayNew);
 
         Ok(Type::Array(Box::new(element_type)))
     }
@@ -397,9 +396,8 @@ impl Generator {
             });
         }
 
-        // Call array.index host function
-        let string_id = self.add_string_constant("array.index");
-        self.builder.call_host_function(string_id);
+        self.builder
+            .call_intrinsic(crate::bytecode::IntrinsicId::ArrayIndex);
 
         Ok(element_type)
     }

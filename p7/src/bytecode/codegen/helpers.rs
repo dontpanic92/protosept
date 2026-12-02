@@ -443,9 +443,12 @@ impl Generator {
             call_col,
         )?;
 
-        // Call the intrinsic host function
-        let string_id = self.add_string_constant(&intrinsic_name);
-        self.builder.call_host_function(string_id);
+        if let Some(intrinsic) = crate::bytecode::IntrinsicId::from_name(&intrinsic_name) {
+            self.builder.call_intrinsic(intrinsic);
+        } else {
+            let string_id = self.add_string_constant(&intrinsic_name);
+            self.builder.call_host_function(string_id);
+        }
 
         // Resolve the return type: if is_self_return is true, it means the method
         // returns "Self" which should be the actual array type.

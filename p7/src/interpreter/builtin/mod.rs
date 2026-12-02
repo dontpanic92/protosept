@@ -4,6 +4,8 @@ mod hashmap;
 mod string;
 mod tuple;
 
+use crate::bytecode::IntrinsicId;
+use crate::errors::RuntimeError;
 use crate::interpreter::context::Context;
 
 pub(crate) fn register_builtin_functions(ctx: &mut Context) {
@@ -85,4 +87,33 @@ pub(crate) fn register_builtin_functions(ctx: &mut Context) {
     ctx.register_host_function("hashmap.keys".to_string(), hashmap::hashmap_keys);
     ctx.register_host_function("hashmap.values".to_string(), hashmap::hashmap_values);
     ctx.register_host_function("hashmap.index".to_string(), hashmap::hashmap_index);
+}
+
+pub(crate) fn invoke_intrinsic(
+    ctx: &mut Context,
+    id: u32,
+) -> crate::interpreter::context::ContextResult<()> {
+    match IntrinsicId::try_from_id(id)
+        .ok_or_else(|| RuntimeError::Other(format!("Unknown intrinsic id: {id}")))?
+    {
+        IntrinsicId::ArrayNew => array::array_new(ctx),
+        IntrinsicId::ArrayIndex => array::array_index(ctx),
+        IntrinsicId::ArrayGet => array::array_get(ctx),
+        IntrinsicId::ArrayLen => array::array_len(ctx),
+        IntrinsicId::ArraySlice => array::array_slice(ctx),
+        IntrinsicId::ArrayPush => array::array_push(ctx),
+        IntrinsicId::ArrayClear => array::array_clear(ctx),
+        IntrinsicId::ArrayPop => array::array_pop(ctx),
+        IntrinsicId::ArraySet => array::array_set(ctx),
+        IntrinsicId::ArraySetInPlace => array::array_set_in_place(ctx),
+        IntrinsicId::ArrayPushValue => array::array_push_value(ctx),
+        IntrinsicId::ArrayClearValue => array::array_clear_value(ctx),
+        IntrinsicId::ArrayInsertValue => array::array_insert_value(ctx),
+        IntrinsicId::ArrayPopValue => array::array_pop_value(ctx),
+        IntrinsicId::ArrayRemoveValue => array::array_remove_value(ctx),
+        IntrinsicId::ArrayInsert => array::array_insert(ctx),
+        IntrinsicId::ArrayRemove => array::array_remove(ctx),
+        IntrinsicId::ArrayIndexOf => array::array_index_of(ctx),
+        IntrinsicId::ArrayJoin => array::array_join(ctx),
+    }
 }

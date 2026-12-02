@@ -1517,6 +1517,9 @@ impl Context {
                     // Call the host function
                     host_fn(self)?;
                 }
+                Instruction::CallIntrinsic(intrinsic_id) => {
+                    super::super::builtin::invoke_intrinsic(self, intrinsic_id)?;
+                }
                 Instruction::CallExternal(module_path_idx, symbol_name_idx) => {
                     let current_module_idx = self.stack_frame()?.module_idx;
                     let target = self.modules[current_module_idx]

@@ -55,6 +55,82 @@ pub fn hash_method_name(name: &str) -> u32 {
     hasher.finish() as u32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum IntrinsicId {
+    ArrayNew = 0,
+    ArrayIndex,
+    ArrayGet,
+    ArrayLen,
+    ArraySlice,
+    ArrayPush,
+    ArrayClear,
+    ArrayPop,
+    ArraySet,
+    ArraySetInPlace,
+    ArrayPushValue,
+    ArrayClearValue,
+    ArrayInsertValue,
+    ArrayPopValue,
+    ArrayRemoveValue,
+    ArrayInsert,
+    ArrayRemove,
+    ArrayIndexOf,
+    ArrayJoin,
+}
+
+impl IntrinsicId {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "array.new" => Self::ArrayNew,
+            "array.index" => Self::ArrayIndex,
+            "array.get" => Self::ArrayGet,
+            "array.len" => Self::ArrayLen,
+            "array.slice" => Self::ArraySlice,
+            "array.push" => Self::ArrayPush,
+            "array.clear" => Self::ArrayClear,
+            "array.pop" => Self::ArrayPop,
+            "array.set" => Self::ArraySet,
+            "array.set_in_place" => Self::ArraySetInPlace,
+            "array.push_value" => Self::ArrayPushValue,
+            "array.clear_value" => Self::ArrayClearValue,
+            "array.insert_value" => Self::ArrayInsertValue,
+            "array.pop_value" => Self::ArrayPopValue,
+            "array.remove_value" => Self::ArrayRemoveValue,
+            "array.insert" => Self::ArrayInsert,
+            "array.remove" => Self::ArrayRemove,
+            "array.index_of" => Self::ArrayIndexOf,
+            "array.join" => Self::ArrayJoin,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn try_from_id(id: u32) -> Option<Self> {
+        Some(match id {
+            0 => Self::ArrayNew,
+            1 => Self::ArrayIndex,
+            2 => Self::ArrayGet,
+            3 => Self::ArrayLen,
+            4 => Self::ArraySlice,
+            5 => Self::ArrayPush,
+            6 => Self::ArrayClear,
+            7 => Self::ArrayPop,
+            8 => Self::ArraySet,
+            9 => Self::ArraySetInPlace,
+            10 => Self::ArrayPushValue,
+            11 => Self::ArrayClearValue,
+            12 => Self::ArrayInsertValue,
+            13 => Self::ArrayPopValue,
+            14 => Self::ArrayRemoveValue,
+            15 => Self::ArrayInsert,
+            16 => Self::ArrayRemove,
+            17 => Self::ArrayIndexOf,
+            18 => Self::ArrayJoin,
+            _ => return None,
+        })
+    }
+}
+
 #[binrw]
 #[brw(little)]
 #[derive(Debug, Clone)]
@@ -327,6 +403,11 @@ pub enum Instruction {
     ClearLocal(u32),
     #[brw(magic = 71u8)]
     ScopedView,
+
+    /// Call a compiler-recognized, VM-owned trusted intrinsic. Unlike
+    /// `InvokeHost`, this path does not establish host re-entry/root guards.
+    #[brw(magic = 72u8)]
+    CallIntrinsic(u32),
 }
 
 pub fn disassemble(instructions: &[u8]) -> Vec<Instruction> {
