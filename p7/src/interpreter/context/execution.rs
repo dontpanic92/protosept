@@ -454,9 +454,8 @@ impl Context {
             let pc = self.modules[module_idx]
                 .instruction_index_to_bytecode_address(inst_pc)
                 .unwrap_or(inst_pc as u32) as usize;
-            let instruction = self.modules[module_idx]
+            let instruction = *self.modules[module_idx]
                 .decoded_instruction(inst_pc)
-                .cloned()
                 .ok_or_else(|| {
                     RuntimeError::Other(format!(
                         "instruction index {} out of bounds in module {}",

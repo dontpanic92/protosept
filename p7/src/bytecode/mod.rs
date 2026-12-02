@@ -145,7 +145,7 @@ impl IntrinsicId {
 
 #[binrw]
 #[brw(little)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum Instruction {
     #[brw(magic = 0u8)]
     Ldi(i64),
