@@ -69,6 +69,13 @@ struct ForeignHandleState {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InterpreterProfile {
     pub instructions: u64,
+    pub load_instructions: u64,
+    pub arithmetic_instructions: u64,
+    pub control_instructions: u64,
+    pub call_instructions: u64,
+    pub location_instructions: u64,
+    pub intrinsic_calls: u64,
+    pub intrinsic_ns: u64,
     pub box_allocations: u64,
     pub gc_runs: u64,
     pub gc_ns: u64,
@@ -247,9 +254,74 @@ impl Context {
     }
 
     #[inline]
-    pub(crate) fn record_instruction(&mut self) {
+    pub(crate) fn record_instruction(&mut self, instruction: &crate::bytecode::Instruction) {
         if self.profiling_enabled {
             self.profile.instructions += 1;
+            use crate::bytecode::Instruction;
+            match instruction {
+                Instruction::Ldi(_)
+                | Instruction::Ldf(_)
+                | Instruction::Lds(_)
+                | Instruction::Ldvar(_)
+                | Instruction::Ldpar(_)
+                | Instruction::Ldfield(_)
+                | Instruction::LdModVar(_)
+                | Instruction::LdExtModVar(_, _)
+                | Instruction::Ldnull => self.profile.load_instructions += 1,
+                Instruction::Add
+                | Instruction::Sub
+                | Instruction::Mul
+                | Instruction::Div
+                | Instruction::Mod
+                | Instruction::Neg
+                | Instruction::And
+                | Instruction::Or
+                | Instruction::Not
+                | Instruction::Eq
+                | Instruction::Neq
+                | Instruction::Lt
+                | Instruction::Gt
+                | Instruction::Lte
+                | Instruction::Gte
+                | Instruction::BitAnd
+                | Instruction::BitOr
+                | Instruction::BitXor
+                | Instruction::IntToFloat => self.profile.arithmetic_instructions += 1,
+                Instruction::Jmp(_)
+                | Instruction::Jif(_)
+                | Instruction::CheckException(_)
+                | Instruction::Ret
+                | Instruction::Throw
+                | Instruction::UnwrapException
+                | Instruction::NullCoalesce
+                | Instruction::IsNull => self.profile.control_instructions += 1,
+                Instruction::Call(_)
+                | Instruction::CallExternal(_, _)
+                | Instruction::CallProtoMethod(_, _)
+                | Instruction::CallClosure(_)
+                | Instruction::InvokeHost(_)
+                | Instruction::CallIntrinsic(_) => self.profile.call_instructions += 1,
+                Instruction::AddressLocal(_)
+                | Instruction::AddressParameter(_)
+                | Instruction::ProjectField(_)
+                | Instruction::ProjectElement
+                | Instruction::LocationLoad
+                | Instruction::LocationStore
+                | Instruction::BoxToReference
+                | Instruction::LocationAlloc
+                | Instruction::ViewLoad
+                | Instruction::ViewLocation
+                | Instruction::ScopedView => self.profile.location_instructions += 1,
+                _ => {}
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_intrinsic_call(&mut self, elapsed_ns: u64) {
+        if self.profiling_enabled {
+            self.profile.intrinsic_calls += 1;
+            self.profile.intrinsic_ns += elapsed_ns;
         }
     }
 

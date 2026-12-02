@@ -330,6 +330,9 @@ impl Context {
     ) -> ContextResult<R> {
         let location = self.location_from_data(value)?;
         self.check_location_write(&location)?;
+        if location.fields.is_empty() {
+            return operation(self.box_heap.get_mut(location.owner, location.generation)?);
+        }
         let mut contents = self.read_location(&location)?.clone();
         let result = operation(&mut contents)?;
         self.write_location(&location, contents)?;

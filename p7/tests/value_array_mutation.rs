@@ -127,6 +127,19 @@ pub fn entry() -> int {
 }
 
 #[test]
+fn boxed_array_alias_observes_mutation() {
+    let result = run(r#"
+pub fn entry() -> int {
+    let xs = box([1, 2, 3]);
+    let alias = xs;
+    xs.push(4);
+    alias.len()
+}
+"#);
+    assert_eq!(result, Data::Int(4));
+}
+
+#[test]
 fn boxed_array_mutation_still_works() {
     let result = run(r#"
 pub fn entry() -> int {

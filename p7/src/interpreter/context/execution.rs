@@ -465,7 +465,7 @@ impl Context {
                 })?;
 
             self.stack_frame_mut()?.pc += 1;
-            self.record_instruction();
+            self.record_instruction(&instruction);
 
             match instruction {
                 Instruction::Ldi(val) => self.stack_frame_mut()?.stack.push(Data::Int(val)),
@@ -1518,7 +1518,11 @@ impl Context {
                     host_fn(self)?;
                 }
                 Instruction::CallIntrinsic(intrinsic_id) => {
+                    let start = self.profiling_enabled().then(std::time::Instant::now);
                     super::super::builtin::invoke_intrinsic(self, intrinsic_id)?;
+                    if let Some(start) = start {
+                        self.record_intrinsic_call(start.elapsed().as_nanos() as u64);
+                    }
                 }
                 Instruction::CallExternal(module_path_idx, symbol_name_idx) => {
                     let current_module_idx = self.stack_frame()?.module_idx;
