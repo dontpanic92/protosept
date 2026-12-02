@@ -102,6 +102,28 @@ pub struct ExternSymbolId {
     pub symbol_id: u32,
 }
 
+#[derive(Clone)]
+struct InlineFunction {
+    param_names: Vec<InternedString>,
+    expression: Expression,
+}
+
+fn inlineable_expression(expression: &Expression) -> bool {
+    match expression {
+        Expression::Identifier(_)
+        | Expression::IntegerLiteral(_)
+        | Expression::FloatLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_) => true,
+        Expression::Unary { right, .. } => inlineable_expression(right),
+        Expression::Binary { left, right, .. } => {
+            inlineable_expression(left) && inlineable_expression(right)
+        }
+        Expression::Cast { expression, .. } => inlineable_expression(expression),
+        _ => false,
+    }
+}
+
 pub struct Generator {
     pub(super) builder: ByteCodeBuilder,
     pub(super) symbol_table: SymbolTable,
@@ -121,6 +143,8 @@ pub struct Generator {
     pub(super) compiling_modules: Rc<RefCell<std::collections::HashSet<InternedString>>>,
     compiled_module_cache: Rc<RefCell<HashMap<InternedString, Module>>>,
     pub(super) _current_module_path: InternedString,
+    inline_functions: HashMap<u32, InlineFunction>,
+    inline_substitutions: HashMap<InternedString, Expression>,
     // Track which local variables have been moved (by their index in locals array)
     pub(super) moved_variables: std::collections::HashSet<u32>,
     // Track which parameters have been moved (by their index in params array)
@@ -251,6 +275,8 @@ impl Generator {
             compiling_modules: Rc::new(RefCell::new(std::collections::HashSet::new())),
             compiled_module_cache: Rc::new(RefCell::new(HashMap::new())),
             _current_module_path: module_path.clone(),
+            inline_functions: HashMap::new(),
+            inline_substitutions: HashMap::new(),
             moved_variables: std::collections::HashSet::new(),
             moved_params: std::collections::HashSet::new(),
             loop_context_stack: Vec::new(),
@@ -1204,6 +1230,8 @@ impl Generator {
             compiling_modules,
             compiled_module_cache,
             _current_module_path: module_path.clone(),
+            inline_functions: HashMap::new(),
+            inline_substitutions: HashMap::new(),
             moved_variables: std::collections::HashSet::new(),
             moved_params: std::collections::HashSet::new(),
             loop_context_stack: Vec::new(),
@@ -1419,6 +1447,28 @@ impl Generator {
         };
 
         let func_id = self.symbol_table.add_function(ty);
+        if !is_generic
+            && intrinsic_name.is_none()
+            && declaration.body.len() == 1
+            && params
+                .iter()
+                .all(|param| param.ty.is_copy_treated(&self.symbol_table))
+            && let [
+                Statement::Return {
+                    expression: Some(expression),
+                    ..
+                },
+            ] = declaration.body.as_slice()
+            && inlineable_expression(expression)
+        {
+            self.inline_functions.insert(
+                func_id,
+                InlineFunction {
+                    param_names: params.iter().map(|param| param.name.clone()).collect(),
+                    expression: *expression.clone(),
+                },
+            );
+        }
         self.reserve_parameter_default_thunks(func_id, &declaration.parameters)?;
 
         // Use a placeholder address; will be patched in generate_function_body

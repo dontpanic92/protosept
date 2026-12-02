@@ -19,6 +19,55 @@ fn run_ok(src: &str) -> Data {
     compile_and_run(src.to_string(), "main").expect("compile + run")
 }
 
+#[test]
+fn tiny_pure_function_is_inlined_at_call_site() {
+    let module = p7::compile(
+        r#"
+fn scale(x: int) -> int { return x * 2; }
+fn main() -> int { scale(21) }
+"#
+        .to_string(),
+    )
+    .expect("compile");
+    let instructions = p7::bytecode::disassemble(&module.instructions);
+    assert!(!instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::Call(symbol)
+            if module
+                .symbols
+                .get(*symbol as usize)
+                .is_some_and(|symbol| symbol.name == "scale")
+    )));
+    let mut context = p7::interpreter::context::Context::new();
+    context.load_module(module);
+    context.push_function("main", vec![]);
+    context.resume().expect("run");
+    assert_eq!(context.stack[0].stack.pop(), Some(Data::Int(42)));
+}
+
+#[test]
+fn recursive_function_is_not_inlined() {
+    let module = p7::compile(
+        r#"
+fn recurse(n: int) -> int {
+    return if n == 0 { 0 } else { recurse(n - 1) };
+}
+fn main() -> int { recurse(3) }
+"#
+        .to_string(),
+    )
+    .expect("compile");
+    let instructions = p7::bytecode::disassemble(&module.instructions);
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::Call(symbol)
+            if module
+                .symbols
+                .get(*symbol as usize)
+                .is_some_and(|symbol| symbol.name == "recurse")
+    )));
+}
+
 fn run_err(src: &str) -> String {
     match compile_and_run(src.to_string(), "main") {
         Ok(v) => panic!("expected failure, got {:?}", v),

@@ -2747,6 +2747,37 @@ impl Generator {
             );
         }
 
+        if let Some(inline) = self.inline_functions.get(&func_id).cloned()
+            && arguments.len() == inline.param_names.len()
+            && arguments
+                .iter()
+                .all(|(name, expression)| name.is_none() && self.inline_safe_argument(expression))
+            && inline
+                .param_names
+                .iter()
+                .all(|name| Self::inline_expression_mentions(&inline.expression, name))
+        {
+            let substitutions = self.inline_substitutions.clone();
+            self.inline_substitutions.extend(
+                inline
+                    .param_names
+                    .iter()
+                    .cloned()
+                    .zip(arguments.iter().map(|(_, expression)| expression.clone())),
+            );
+            let result = self.generate_expression(inline.expression);
+            self.inline_substitutions = substitutions;
+            let result = result?;
+            if !self.types_compatible(&result, &function_def.return_type) {
+                return Err(SemanticError::TypeMismatch {
+                    lhs: self.type_to_string(&function_def.return_type),
+                    rhs: self.type_to_string(&result),
+                    pos: SourcePos::at(call_line, call_col),
+                });
+            }
+            return Ok(result);
+        }
+
         let ordered_exprs = self.process_arguments(
             &call_name,
             call_line,
@@ -2771,6 +2802,40 @@ impl Generator {
         }
 
         Ok(function_def.return_type.clone())
+    }
+
+    fn inline_safe_argument(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Identifier(_)
+            | Expression::IntegerLiteral(_)
+            | Expression::FloatLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_) => true,
+            Expression::Unary { right, .. } => self.inline_safe_argument(right),
+            Expression::Binary { left, right, .. } => {
+                self.inline_safe_argument(left) && self.inline_safe_argument(right)
+            }
+            _ => false,
+        }
+    }
+
+    fn inline_expression_mentions(expression: &Expression, name: &InternedString) -> bool {
+        match expression {
+            Expression::Identifier(identifier) => identifier.name == *name,
+            Expression::Unary { right, .. } => Self::inline_expression_mentions(right, name),
+            Expression::Binary { left, right, .. } => {
+                Self::inline_expression_mentions(left, name)
+                    || Self::inline_expression_mentions(right, name)
+            }
+            Expression::FieldAccess { object, .. } => {
+                Self::inline_expression_mentions(object, name)
+            }
+            Expression::ArrayIndex { array, index, .. } => {
+                Self::inline_expression_mentions(array, name)
+                    || Self::inline_expression_mentions(index, name)
+            }
+            _ => false,
+        }
     }
 
     /// Generate a call to a generic function that was written **without**

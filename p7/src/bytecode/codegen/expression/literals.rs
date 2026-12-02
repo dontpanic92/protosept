@@ -60,6 +60,13 @@ impl Generator {
         &mut self,
         identifier: Identifier,
     ) -> SaResult<Type> {
+        if let Some(replacement) = self.inline_substitutions.remove(&identifier.name) {
+            let result = self.generate_expression(replacement.clone());
+            self.inline_substitutions
+                .insert(identifier.name, replacement);
+            return result;
+        }
+
         // Handle `Self` keyword for type references in methods
         if identifier.name == "Self" {
             if let Some(self_type) = &self.current_self_type {
