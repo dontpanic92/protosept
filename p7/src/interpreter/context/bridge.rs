@@ -284,8 +284,15 @@ impl Context {
         vtable_slot: u32,
     ) -> ContextResult<Vec<Option<String>>> {
         Ok(self
-            .foreign_method_argument_tags_cached(type_tag, vtable_slot)?
-            .to_vec())
+            .foreign_method_argument_kinds_cached(type_tag, vtable_slot)?
+            .iter()
+            .map(|kind| match kind {
+                super::ForeignArgumentKind::Value(tag) => tag.clone(),
+                super::ForeignArgumentKind::IntArray | super::ForeignArgumentKind::FloatArray => {
+                    None
+                }
+            })
+            .collect())
     }
 
     pub fn foreign_method_argument_tags_cached(
@@ -293,6 +300,22 @@ impl Context {
         type_tag: &str,
         vtable_slot: u32,
     ) -> ContextResult<std::rc::Rc<[Option<String>]>> {
+        Ok(self
+            .foreign_method_argument_kinds_cached(type_tag, vtable_slot)?
+            .iter()
+            .map(|kind| match kind {
+                super::ForeignArgumentKind::Value(tag) => tag.clone(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .into())
+    }
+
+    pub fn foreign_method_argument_kinds_cached(
+        &self,
+        type_tag: &str,
+        vtable_slot: u32,
+    ) -> ContextResult<std::rc::Rc<[super::ForeignArgumentKind]>> {
         if let Some(metadata) = self
             .foreign_argument_metadata
             .borrow()
@@ -300,16 +323,17 @@ impl Context {
             .and_then(|slots| slots.get(&vtable_slot))
             .cloned()
         {
-            return Ok(metadata.tags.clone());
+            return Ok(metadata.kinds.clone());
         }
-        fn tag(ty: &Type, types: &[TypeDefinition]) -> Option<String> {
+
+        fn protocol_tag(ty: &Type, types: &[TypeDefinition]) -> Option<String> {
             match ty {
                 Type::BoxType(inner)
                 | Type::RetainedReference(inner)
                 | Type::Reference(inner)
                 | Type::RefMut(inner)
                 | Type::HandleType(inner)
-                | Type::Nullable(inner) => tag(inner, types),
+                | Type::Nullable(inner) => protocol_tag(inner, types),
                 Type::Proto(id) => match types.get(*id as usize) {
                     Some(TypeDefinition::Proto(proto)) => {
                         proto.foreign_type_tag.as_ref().map(ToString::to_string)
@@ -319,8 +343,28 @@ impl Context {
                 _ => None,
             }
         }
+        fn kind(ty: &Type, types: &[TypeDefinition]) -> super::ForeignArgumentKind {
+            let array = match ty {
+                Type::Array(_) => ty,
+                Type::BoxType(inner) => inner.as_ref(),
+                _ => ty,
+            };
+            if let Type::Array(inner) = array {
+                return match inner.as_ref() {
+                    Type::Primitive(crate::semantic::PrimitiveType::Int) => {
+                        super::ForeignArgumentKind::IntArray
+                    }
+                    Type::Primitive(crate::semantic::PrimitiveType::Float) => {
+                        super::ForeignArgumentKind::FloatArray
+                    }
+                    _ => super::ForeignArgumentKind::Value(None),
+                };
+            }
+            super::ForeignArgumentKind::Value(protocol_tag(ty, types))
+        }
+
         let count = self.foreign_method_argument_count(type_tag, vtable_slot)?;
-        let mut tags = None;
+        let mut kinds = None;
         for module in &self.modules {
             for definition in &module.types {
                 if let TypeDefinition::Proto(proto) = definition
@@ -333,32 +377,35 @@ impl Context {
                     let current: Vec<_> = params
                         .iter()
                         .skip(1)
-                        .map(|ty| tag(ty, &module.types))
+                        .map(|ty| kind(ty, &module.types))
                         .collect();
-                    if current.len() != count || tags.as_ref().is_some_and(|tags| tags != &current)
+                    if current.len() != count
+                        || kinds.as_ref().is_some_and(|kinds| kinds != &current)
                     {
                         return Err(RuntimeError::Other(format!(
                             "Conflicting foreign argument metadata for '{type_tag}' slot {vtable_slot}"
                         )));
                     }
-                    tags = Some(current);
+                    kinds = Some(current);
                 }
             }
         }
-        let tags = tags.ok_or_else(|| {
+        let kinds = kinds.ok_or_else(|| {
             RuntimeError::Other(format!(
                 "Foreign argument metadata not found for '{type_tag}' slot {vtable_slot}"
             ))
         })?;
-        let tags: std::rc::Rc<[Option<String>]> = tags.into();
+        let kinds: std::rc::Rc<[super::ForeignArgumentKind]> = kinds.into();
         self.foreign_argument_metadata
             .borrow_mut()
             .entry(type_tag.to_string())
             .or_default()
             .insert(
                 vtable_slot,
-                std::rc::Rc::new(super::ForeignArgumentMetadata { tags: tags.clone() }),
+                std::rc::Rc::new(super::ForeignArgumentMetadata {
+                    kinds: kinds.clone(),
+                }),
             );
-        Ok(tags)
+        Ok(kinds)
     }
 }

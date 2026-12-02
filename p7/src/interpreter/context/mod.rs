@@ -50,7 +50,14 @@ pub(crate) struct NativeRegistrationCheckpoint {
 }
 
 struct ForeignArgumentMetadata {
-    tags: Rc<[Option<String>]>,
+    kinds: Rc<[ForeignArgumentKind]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForeignArgumentKind {
+    Value(Option<String>),
+    IntArray,
+    FloatArray,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -214,6 +221,24 @@ impl Context {
 
     pub fn profile_snapshot(&self) -> InterpreterProfile {
         self.profile
+    }
+
+    pub fn clone_boxed_value(&self, data: &Data) -> ContextResult<Data> {
+        let (idx, generation) = match data {
+            Data::BoxRef { idx, generation } => (*idx, *generation),
+            other => {
+                return Err(RuntimeError::Other(format!(
+                    "expected boxed value, got {other:?}"
+                )));
+            }
+        };
+        Ok(self.box_heap.get(idx, generation)?.clone())
+    }
+
+    pub fn box_value(&mut self, value: Data) -> Data {
+        let (idx, generation) = self.box_heap.alloc(value);
+        self.record_box_allocation();
+        Data::BoxRef { idx, generation }
     }
 
     pub fn reset_profile(&mut self) {
