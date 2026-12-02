@@ -45,6 +45,7 @@ impl Context {
             })?;
             let var_count = module.module_var_count as usize;
             self.modules.push(module);
+            self.foreign_argument_metadata.get_mut().clear();
             self.module_vars.push(vec![Data::Int(0); var_count]);
             if artifact_index != root_module_id {
                 self.imported_modules.insert(module_path, module_index);
@@ -98,6 +99,7 @@ impl Context {
         let var_count = module.module_var_count as usize;
         let module_idx = self.modules.len();
         self.modules.push(module);
+        self.foreign_argument_metadata.get_mut().clear();
         self.module_vars.push(vec![Data::Int(0); var_count]);
 
         // Now register and load all imported modules
@@ -134,6 +136,7 @@ impl Context {
         let var_count = module.module_var_count as usize;
         let module_idx = self.modules.len();
         self.modules.push(module);
+        self.foreign_argument_metadata.get_mut().clear();
         self.module_vars.push(vec![Data::Int(0); var_count]);
 
         // Register imported modules of this module

@@ -53,7 +53,7 @@ impl Hash for ManagedLocation {
 impl Context {
     pub(crate) fn allocate_location(&mut self, value: Data) -> ManagedLocation {
         let (owner, generation) = self.box_heap.alloc(value);
-        self.allocation_count += 1;
+        self.record_box_allocation();
         ManagedLocation {
             runtime_id: self.instance_id(),
             owner,

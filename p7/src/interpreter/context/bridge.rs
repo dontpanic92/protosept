@@ -283,6 +283,25 @@ impl Context {
         type_tag: &str,
         vtable_slot: u32,
     ) -> ContextResult<Vec<Option<String>>> {
+        Ok(self
+            .foreign_method_argument_tags_cached(type_tag, vtable_slot)?
+            .to_vec())
+    }
+
+    pub fn foreign_method_argument_tags_cached(
+        &self,
+        type_tag: &str,
+        vtable_slot: u32,
+    ) -> ContextResult<std::rc::Rc<[Option<String>]>> {
+        if let Some(metadata) = self
+            .foreign_argument_metadata
+            .borrow()
+            .get(type_tag)
+            .and_then(|slots| slots.get(&vtable_slot))
+            .cloned()
+        {
+            return Ok(metadata.tags.clone());
+        }
         fn tag(ty: &Type, types: &[TypeDefinition]) -> Option<String> {
             match ty {
                 Type::BoxType(inner)
@@ -326,10 +345,20 @@ impl Context {
                 }
             }
         }
-        tags.ok_or_else(|| {
+        let tags = tags.ok_or_else(|| {
             RuntimeError::Other(format!(
                 "Foreign argument metadata not found for '{type_tag}' slot {vtable_slot}"
             ))
-        })
+        })?;
+        let tags: std::rc::Rc<[Option<String>]> = tags.into();
+        self.foreign_argument_metadata
+            .borrow_mut()
+            .entry(type_tag.to_string())
+            .or_default()
+            .insert(
+                vtable_slot,
+                std::rc::Rc::new(super::ForeignArgumentMetadata { tags: tags.clone() }),
+            );
+        Ok(tags)
     }
 }

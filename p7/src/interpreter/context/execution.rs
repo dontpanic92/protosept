@@ -465,6 +465,7 @@ impl Context {
                 })?;
 
             self.stack_frame_mut()?.pc += 1;
+            self.record_instruction();
 
             match instruction {
                 Instruction::Ldi(val) => self.stack_frame_mut()?.stack.push(Data::Int(val)),
@@ -1132,7 +1133,7 @@ impl Context {
                         .push(Data::BoxRef { idx, generation });
 
                     // Trigger GC if threshold is reached
-                    self.allocation_count += 1;
+                    self.record_box_allocation();
                     if self.allocation_count >= self.gc_threshold {
                         self.collect_garbage()?;
                         self.allocation_count = 0;

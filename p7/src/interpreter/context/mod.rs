@@ -49,10 +49,24 @@ pub(crate) struct NativeRegistrationCheckpoint {
     foreign_types: HashMap<String, ForeignTypeReg>,
 }
 
+struct ForeignArgumentMetadata {
+    tags: Rc<[Option<String>]>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ForeignHandleState {
     generation: u64,
     valid: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InterpreterProfile {
+    pub instructions: u64,
+    pub box_allocations: u64,
+    pub gc_runs: u64,
+    pub gc_ns: u64,
+    pub foreign_calls: u64,
+    pub foreign_ns: u64,
 }
 
 pub struct Context {
@@ -64,6 +78,9 @@ pub struct Context {
     // GC state
     allocation_count: usize,
     gc_threshold: usize,
+    profiling_enabled: bool,
+    profile: InterpreterProfile,
+    foreign_profile_children_ns: Vec<u64>,
     // Vtable for dynamic dispatch: (origin_module_idx, concrete_type_id, method_name_hash) -> symbol_id.
     // `origin_module_idx` is the module that defined `concrete_type_id`; both numeric ids are
     // meaningful only within that module, so the key must include the module to avoid collisions
@@ -93,6 +110,8 @@ pub struct Context {
     // a foreign value stamped by one module flows to another. See
     // `discover_foreign_carriers` for the maintenance logic.
     pub(super) foreign_carrier_methods: HashMap<String, Vec<ForeignCarrierMethod>>,
+    foreign_argument_metadata:
+        std::cell::RefCell<HashMap<String, HashMap<u32, Rc<ForeignArgumentMetadata>>>>,
     // Dynamic foreign type_tag -> direct base type_tags, discovered from
     // serialized Proto inheritance metadata as modules are loaded.
     foreign_tag_bases: HashMap<String, std::collections::HashSet<String>>,
@@ -153,6 +172,9 @@ impl Context {
             box_heap: BoxHeap::new(),
             allocation_count: 0,
             gc_threshold: 100, // Run GC after every 100 allocations
+            profiling_enabled: false,
+            profile: InterpreterProfile::default(),
+            foreign_profile_children_ns: Vec::new(),
             vtable: HashMap::new(),
             host_functions: HashMap::new(),
             imported_modules: HashMap::new(),
@@ -162,6 +184,7 @@ impl Context {
             foreign_types: HashMap::new(),
             foreign_uuids: HashMap::new(),
             foreign_carrier_methods: HashMap::new(),
+            foreign_argument_metadata: std::cell::RefCell::new(HashMap::new()),
             foreign_tag_bases: HashMap::new(),
             foreign_handles: HashMap::new(),
             external_roots: Vec::new(),
@@ -181,6 +204,65 @@ impl Context {
 
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.profiling_enabled = enabled;
+        self.profile = InterpreterProfile::default();
+        self.foreign_profile_children_ns.clear();
+    }
+
+    pub fn profile_snapshot(&self) -> InterpreterProfile {
+        self.profile
+    }
+
+    pub fn reset_profile(&mut self) {
+        self.profile = InterpreterProfile::default();
+        self.foreign_profile_children_ns.clear();
+    }
+
+    #[inline]
+    pub(crate) fn record_instruction(&mut self) {
+        if self.profiling_enabled {
+            self.profile.instructions += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_box_allocation(&mut self) {
+        self.allocation_count += 1;
+        if self.profiling_enabled {
+            self.profile.box_allocations += 1;
+        }
+    }
+
+    #[inline]
+    pub fn begin_foreign_call(&mut self) -> bool {
+        if !self.profiling_enabled {
+            return false;
+        }
+        self.foreign_profile_children_ns.push(0);
+        true
+    }
+
+    #[inline]
+    pub fn end_foreign_call(&mut self, elapsed_ns: u64, profiling: bool) {
+        if !profiling {
+            return;
+        }
+        let nested_ns = self.foreign_profile_children_ns.pop().unwrap_or(0);
+        if let Some(parent_nested_ns) = self.foreign_profile_children_ns.last_mut() {
+            *parent_nested_ns += elapsed_ns;
+        }
+        if self.profiling_enabled {
+            self.profile.foreign_calls += 1;
+            self.profile.foreign_ns += elapsed_ns.saturating_sub(nested_ns);
+        }
+    }
+
+    #[inline]
+    pub fn profiling_enabled(&self) -> bool {
+        self.profiling_enabled
     }
 
     /// Set the containing directory of the entry script (filesystem-only).
@@ -647,7 +729,7 @@ impl Context {
             handle_generation,
         };
         let (box_idx, generation) = self.box_heap.alloc(payload);
-        self.allocation_count += 1;
+        self.record_box_allocation();
 
         Ok(Data::ProtoBoxRef {
             box_idx,
