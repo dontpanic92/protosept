@@ -898,6 +898,16 @@ impl StackFrame {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.params.clear();
+        self.locals.clear();
+        self.stack.clear();
+        self.pc = std::usize::MAX;
+        self.module_idx = 0;
+        self.local_locations.clear();
+        self.parameter_locations.clear();
+    }
+
     pub(crate) fn pop(&mut self) -> ContextResult<Data> {
         self.stack.pop().ok_or(RuntimeError::StackUnderflow)
     }

@@ -86,6 +86,7 @@ pub struct InterpreterProfile {
 pub struct Context {
     instance_id: u64,
     pub stack: Vec<StackFrame>,
+    frame_pool: Vec<StackFrame>,
     modules: Vec<Module>,
     pub heap: Vec<Struct>,
     pub box_heap: BoxHeap,
@@ -181,6 +182,7 @@ impl Context {
         let mut ctx = Self {
             instance_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             stack: vec![StackFrame::new()],
+            frame_pool: Vec::new(),
             modules: Vec::new(),
             heap: Vec::new(),
             box_heap: BoxHeap::new(),
@@ -218,6 +220,31 @@ impl Context {
 
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    pub(crate) fn acquire_frame(&mut self) -> StackFrame {
+        self.frame_pool.pop().unwrap_or_else(StackFrame::new)
+    }
+
+    pub(crate) fn recycle_frame(&mut self, mut frame: StackFrame) {
+        if self.frame_pool.len() >= 32 {
+            return;
+        }
+        frame.reset();
+        self.frame_pool.push(frame);
+    }
+
+    pub(crate) fn pop_frame(&mut self) -> Option<StackFrame> {
+        let frame = self.stack.pop()?;
+        Some(frame)
+    }
+
+    pub(crate) fn truncate_frames(&mut self, depth: usize) {
+        while self.stack.len() > depth {
+            if let Some(frame) = self.pop_frame() {
+                self.recycle_frame(frame);
+            }
+        }
     }
 
     pub fn set_profiling(&mut self, enabled: bool) {

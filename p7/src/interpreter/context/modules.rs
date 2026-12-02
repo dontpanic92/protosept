@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::Context;
 use super::ForeignCarrierMethod;
-use super::data::{Data, StackFrame};
+use super::data::Data;
 
 impl Context {
     pub fn load_flat_artifact(
@@ -490,7 +490,7 @@ impl Context {
 
     /// Run module-level initialization code (initializes module-level bindings).
     fn run_module_init(&mut self, module_idx: usize, init_address: usize) {
-        let mut init_frame = StackFrame::new();
+        let mut init_frame = self.acquire_frame();
         init_frame.pc = self
             .modules
             .get(module_idx)
@@ -502,7 +502,9 @@ impl Context {
         let _ = self.run_interpreter_loop();
         // Pop the init frame
         if self.stack.len() > 1 {
-            self.stack.pop();
+            if let Some(frame) = self.pop_frame() {
+                self.recycle_frame(frame);
+            }
         }
     }
 

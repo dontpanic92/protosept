@@ -44,7 +44,7 @@ impl Context {
             .get_function_address()
             .unwrap();
 
-        let mut stack_frame = StackFrame::new();
+        let mut stack_frame = self.acquire_frame();
         stack_frame.params = params;
         stack_frame.pc = self.modules[module_idx]
             .bytecode_address_to_instruction_index(addr)
@@ -149,11 +149,10 @@ impl Context {
             self.validate_reference_graph(value, true)?;
         }
 
+        let mut new_frame = self.acquire_frame();
         let stack = &mut self.stack_frame_mut()?.stack;
         stack.push(receiver);
         stack.extend(args);
-
-        let mut new_frame = StackFrame::new();
         new_frame.module_idx = module_idx;
         new_frame.params = stack.split_off(stack.len() - args_len);
         new_frame.pc =
@@ -278,7 +277,7 @@ impl Context {
             .iter()
             .try_for_each(|value| self.validate_reference_graph(value, true));
         if let Err(error) = validation {
-            self.stack.truncate(base_depth);
+            self.truncate_frames(base_depth);
             return Err(error);
         }
         let prev_stop = self.stop_depth;
@@ -287,7 +286,7 @@ impl Context {
         let result = self.run_interpreter_loop();
         self.stop_depth = prev_stop;
         if let Err(error) = result {
-            self.stack.truncate(base_depth);
+            self.truncate_frames(base_depth);
             if !self.collection_guards.is_empty() {
                 self.collect_garbage()?;
             }
@@ -300,7 +299,9 @@ impl Context {
         // thread its top-of-stack onto the caller's frame.
         if self.stack.len() > base_depth {
             let return_value = self.stack_frame_mut()?.stack.pop();
-            self.stack.pop();
+            if let Some(frame) = self.pop_frame() {
+                self.recycle_frame(frame);
+            }
             if let Some(value) = return_value
                 && let Ok(frame) = self.stack_frame_mut()
             {
@@ -341,22 +342,16 @@ impl Context {
         let base_depth = self.stack.len();
         let caller_stack_len = self.stack.last().map_or(0, |frame| frame.stack.len());
 
-        let mut params = captures.as_ref().clone();
-        params.extend(args);
-        for value in &params {
+        let mut frame = self.acquire_frame();
+        frame.params.extend(captures.iter().cloned());
+        frame.params.extend(args);
+        for value in &frame.params {
             self.validate_reference_graph(value, true)?;
         }
         let target_pc =
             self.resolve_instruction_address(closure_module_idx, func_addr, "closure address")?;
-        let frame = StackFrame {
-            params,
-            locals: Vec::new(),
-            stack: Vec::new(),
-            pc: target_pc,
-            module_idx: closure_module_idx,
-            local_locations: Default::default(),
-            parameter_locations: Default::default(),
-        };
+        frame.pc = target_pc;
+        frame.module_idx = closure_module_idx;
         self.stack.push(frame);
 
         let prev_stop = self.stop_depth;
@@ -366,7 +361,7 @@ impl Context {
 
         self.stop_depth = prev_stop;
         if let Err(error) = result {
-            self.stack.truncate(base_depth);
+            self.truncate_frames(base_depth);
             if !self.collection_guards.is_empty() {
                 self.collect_garbage()?;
             }
@@ -400,22 +395,16 @@ impl Context {
 
         let base_depth = self.stack.len();
 
-        let mut params = captures.as_ref().clone();
-        params.extend(args);
-        for value in &params {
+        let mut frame = self.acquire_frame();
+        frame.params.extend(captures.iter().cloned());
+        frame.params.extend(args);
+        for value in &frame.params {
             self.validate_reference_graph(value, true)?;
         }
         let target_pc =
             self.resolve_instruction_address(closure_module_idx, func_addr, "closure address")?;
-        let frame = StackFrame {
-            params,
-            locals: Vec::new(),
-            stack: Vec::new(),
-            pc: target_pc,
-            module_idx: closure_module_idx,
-            local_locations: Default::default(),
-            parameter_locations: Default::default(),
-        };
+        frame.pc = target_pc;
+        frame.module_idx = closure_module_idx;
         self.stack.push(frame);
 
         let prev_stop = self.stop_depth;
@@ -425,7 +414,7 @@ impl Context {
 
         self.stop_depth = prev_stop;
         if let Err(error) = result {
-            self.stack.truncate(base_depth);
+            self.truncate_frames(base_depth);
             if !self.collection_guards.is_empty() {
                 self.collect_garbage()?;
             }
@@ -906,7 +895,7 @@ impl Context {
                         .ok_or(RuntimeError::FunctionNotFound)?
                         .clone();
 
-                    let mut new_frame = StackFrame::new();
+                    let mut new_frame = self.acquire_frame();
                     new_frame.module_idx = module_idx; // Stay in the same module
                     let stack = &mut self.stack_frame_mut()?.stack;
                     new_frame.params = stack.split_off(stack.len() - call_target.args_len);
@@ -1064,7 +1053,9 @@ impl Context {
                 }
                 Instruction::Ret => {
                     let return_value = self.stack_frame_mut()?.stack.pop();
-                    self.stack.pop();
+                    if let Some(frame) = self.pop_frame() {
+                        self.recycle_frame(frame);
+                    }
                     if let Some(value) = return_value
                         && let Ok(frame) = self.stack_frame_mut()
                     {
@@ -1099,7 +1090,9 @@ impl Context {
                             }
                         };
                         // Pop the current stack frame (return from function)
-                        self.stack.pop();
+                        if let Some(frame) = self.pop_frame() {
+                            self.recycle_frame(frame);
+                        }
                         // Push exception to caller's frame
                         if let Ok(frame) = self.stack_frame_mut() {
                             frame.stack.push(Data::Exception(exception_value));
@@ -1466,7 +1459,7 @@ impl Context {
                             target_pc,
                             args_len,
                         } => {
-                            let mut new_frame = StackFrame::new();
+                            let mut new_frame = self.acquire_frame();
                             new_frame.module_idx = target_module_idx;
                             let stack = &mut self.stack_frame_mut()?.stack;
                             new_frame.params = stack.split_off(stack.len() - args_len);
@@ -1564,7 +1557,7 @@ impl Context {
                         .clone();
 
                     // Create new stack frame with arguments
-                    let mut new_frame = StackFrame::new();
+                    let mut new_frame = self.acquire_frame();
                     new_frame.module_idx = target.module_idx; // Execute in the context of the target module
                     let stack = &mut self.stack_frame_mut()?.stack;
                     new_frame.params = stack.split_off(stack.len() - target.args_len);
@@ -1692,22 +1685,16 @@ impl Context {
                             // The closure runs in its DEFINING module, not the
                             // caller's, so `func_addr` resolves and dispatches
                             // correctly across module boundaries.
-                            let mut params = captures.as_ref().clone();
-                            params.extend(args);
                             let target_pc = self.resolve_instruction_address(
                                 closure_module_idx,
                                 func_addr,
                                 "closure address",
                             )?;
-                            let frame = StackFrame {
-                                params,
-                                locals: Vec::new(),
-                                stack: Vec::new(),
-                                pc: target_pc,
-                                module_idx: closure_module_idx,
-                                local_locations: Default::default(),
-                                parameter_locations: Default::default(),
-                            };
+                            let mut frame = self.acquire_frame();
+                            frame.params.extend(captures.iter().cloned());
+                            frame.params.extend(args);
+                            frame.pc = target_pc;
+                            frame.module_idx = closure_module_idx;
                             self.stack.push(frame);
                         }
                         _ => {
