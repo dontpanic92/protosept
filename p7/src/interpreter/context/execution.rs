@@ -287,9 +287,7 @@ impl Context {
         self.stop_depth = prev_stop;
         if let Err(error) = result {
             self.truncate_frames(base_depth);
-            if !self.collection_guards.is_empty() {
-                self.collect_garbage()?;
-            }
+            self.prune_collection_guards();
             return Err(error);
         }
 
@@ -362,9 +360,7 @@ impl Context {
         self.stop_depth = prev_stop;
         if let Err(error) = result {
             self.truncate_frames(base_depth);
-            if !self.collection_guards.is_empty() {
-                self.collect_garbage()?;
-            }
+            self.prune_collection_guards();
             return Err(error);
         }
 
@@ -415,9 +411,7 @@ impl Context {
         self.stop_depth = prev_stop;
         if let Err(error) = result {
             self.truncate_frames(base_depth);
-            if !self.collection_guards.is_empty() {
-                self.collect_garbage()?;
-            }
+            self.prune_collection_guards();
             return Err(error);
         }
         Ok(())
@@ -1061,9 +1055,7 @@ impl Context {
                     {
                         frame.stack.push(value);
                     }
-                    if !self.collection_guards.is_empty() {
-                        self.collect_garbage()?;
-                    }
+                    self.prune_collection_guards();
                 }
                 Instruction::Pop => {
                     self.stack_frame_mut()?.stack.pop();
@@ -1097,9 +1089,7 @@ impl Context {
                         if let Ok(frame) = self.stack_frame_mut() {
                             frame.stack.push(Data::Exception(exception_value));
                         }
-                        if !self.collection_guards.is_empty() {
-                            self.collect_garbage()?;
-                        }
+                        self.prune_collection_guards();
                         // Don't return Ok(()), continue execution in caller
                     } else {
                         return Err(RuntimeError::StackUnderflow);
@@ -1207,9 +1197,7 @@ impl Context {
                     if let Some(value) = frame.locals.get_mut(index as usize) {
                         *value = Data::Null;
                     }
-                    if !self.collection_guards.is_empty() {
-                        self.collect_garbage()?;
-                    }
+                    self.prune_collection_guards();
                 }
                 Instruction::ViewLoad => {
                     let value = self.stack_frame_mut()?.pop()?;

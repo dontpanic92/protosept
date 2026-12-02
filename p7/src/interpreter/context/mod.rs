@@ -257,6 +257,13 @@ impl Context {
         self.profile
     }
 
+    pub(crate) fn prune_collection_guards(&mut self) -> bool {
+        let old_len = self.collection_guards.len();
+        self.collection_guards
+            .retain(|guard| guard.strong_count() != 0);
+        old_len != self.collection_guards.len()
+    }
+
     pub fn clone_boxed_value(&self, data: &Data) -> ContextResult<Data> {
         let (idx, generation) = match data {
             Data::BoxRef { idx, generation } => (*idx, *generation),
