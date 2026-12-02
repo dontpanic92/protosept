@@ -486,7 +486,12 @@ impl Context {
                         .push(Data::String(string_const));
                 }
                 Instruction::Ldvar(idx) => {
-                    if let Some(location) = self.stack_frame()?.local_locations.get(&idx) {
+                    if let Some(location) = self
+                        .stack_frame()?
+                        .local_locations
+                        .get(idx as usize)
+                        .and_then(Option::as_ref)
+                    {
                         let value = self.read_location(location)?.clone();
                         self.stack_frame_mut()?.stack.push(value);
                         continue;
@@ -505,9 +510,18 @@ impl Context {
                 Instruction::Stvar(idx) | Instruction::Initvar(idx) => {
                     if let Some(data) = self.stack_frame_mut()?.stack.pop() {
                         if matches!(instruction, Instruction::Initvar(_)) {
-                            self.stack_frame_mut()?.local_locations.remove(&idx);
-                        } else if let Some(location) =
-                            self.stack_frame()?.local_locations.get(&idx).cloned()
+                            if let Some(slot) = self
+                                .stack_frame_mut()?
+                                .local_locations
+                                .get_mut(idx as usize)
+                            {
+                                *slot = None;
+                            }
+                        } else if let Some(location) = self
+                            .stack_frame()?
+                            .local_locations
+                            .get(idx as usize)
+                            .and_then(|location| location.clone())
                         {
                             self.write_location(&location, data)?;
                             continue;
@@ -523,7 +537,12 @@ impl Context {
                     }
                 }
                 Instruction::Ldpar(param_id) => {
-                    if let Some(location) = self.stack_frame()?.parameter_locations.get(&param_id) {
+                    if let Some(location) = self
+                        .stack_frame()?
+                        .parameter_locations
+                        .get(param_id as usize)
+                        .and_then(Option::as_ref)
+                    {
                         let value = self.read_location(location)?.clone();
                         self.stack_frame_mut()?.stack.push(value);
                         continue;
@@ -1189,7 +1208,9 @@ impl Context {
                 }
                 Instruction::ClearLocal(index) => {
                     let frame = self.stack_frame_mut()?;
-                    frame.local_locations.remove(&index);
+                    if let Some(location) = frame.local_locations.get_mut(index as usize) {
+                        *location = None;
+                    }
                     if let Some(value) = frame.locals.get_mut(index as usize) {
                         *value = Data::Null;
                     }

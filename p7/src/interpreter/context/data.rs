@@ -881,8 +881,8 @@ pub struct StackFrame {
     pub stack: Vec<Data>,
     pub pc: usize,
     pub module_idx: usize, // Which module this frame is executing from
-    pub(crate) local_locations: std::collections::HashMap<u32, super::ManagedLocation>,
-    pub(crate) parameter_locations: std::collections::HashMap<u32, super::ManagedLocation>,
+    pub(crate) local_locations: Vec<Option<super::ManagedLocation>>,
+    pub(crate) parameter_locations: Vec<Option<super::ManagedLocation>>,
 }
 
 impl StackFrame {
@@ -893,8 +893,8 @@ impl StackFrame {
             stack: Vec::new(),
             pc: std::usize::MAX,
             module_idx: 0, // Default to main module
-            local_locations: std::collections::HashMap::new(),
-            parameter_locations: std::collections::HashMap::new(),
+            local_locations: Vec::new(),
+            parameter_locations: Vec::new(),
         }
     }
 

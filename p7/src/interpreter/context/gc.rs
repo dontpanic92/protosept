@@ -45,8 +45,9 @@ impl Context {
             pending.extend(&frame.params);
             for location in frame
                 .local_locations
-                .values()
-                .chain(frame.parameter_locations.values())
+                .iter()
+                .chain(frame.parameter_locations.iter())
+                .flatten()
             {
                 if location.runtime_id == self.instance_id()
                     && let Ok(value) = self.box_heap.get(location.owner, location.generation)

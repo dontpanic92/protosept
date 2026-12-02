@@ -408,7 +408,12 @@ impl Context {
     }
 
     pub(crate) fn address_local(&mut self, index: u32) -> ContextResult<ManagedLocation> {
-        if let Some(location) = self.stack_frame()?.local_locations.get(&index) {
+        if let Some(location) = self
+            .stack_frame()?
+            .local_locations
+            .get(index as usize)
+            .and_then(Option::as_ref)
+        {
             return Ok(location.clone());
         }
         let value = self
@@ -418,9 +423,11 @@ impl Context {
             .cloned()
             .ok_or_else(|| RuntimeError::VariableNotFound(format!("local index {index}")))?;
         let location = self.allocate_location(value);
-        self.stack_frame_mut()?
-            .local_locations
-            .insert(index, location.clone());
+        let frame = self.stack_frame_mut()?;
+        if frame.local_locations.len() <= index as usize {
+            frame.local_locations.resize(index as usize + 1, None);
+        }
+        frame.local_locations[index as usize] = Some(location.clone());
         // The cell is authoritative; do not retain its old contents as a
         // second, stale GC root in frame storage.
         self.stack_frame_mut()?.locals[index as usize] = Data::Null;
@@ -428,7 +435,12 @@ impl Context {
     }
 
     pub(crate) fn address_parameter(&mut self, index: u32) -> ContextResult<ManagedLocation> {
-        if let Some(location) = self.stack_frame()?.parameter_locations.get(&index) {
+        if let Some(location) = self
+            .stack_frame()?
+            .parameter_locations
+            .get(index as usize)
+            .and_then(Option::as_ref)
+        {
             return Ok(location.clone());
         }
         let value = self
@@ -438,9 +450,11 @@ impl Context {
             .cloned()
             .ok_or_else(|| RuntimeError::VariableNotFound(format!("parameter index {index}")))?;
         let location = self.allocate_location(value);
-        self.stack_frame_mut()?
-            .parameter_locations
-            .insert(index, location.clone());
+        let frame = self.stack_frame_mut()?;
+        if frame.parameter_locations.len() <= index as usize {
+            frame.parameter_locations.resize(index as usize + 1, None);
+        }
+        frame.parameter_locations[index as usize] = Some(location.clone());
         self.stack_frame_mut()?.params[index as usize] = Data::Null;
         Ok(location)
     }
