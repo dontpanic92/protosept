@@ -140,6 +140,56 @@ pub fn entry() -> int {
 }
 
 #[test]
+fn boxed_array_extend_literal_is_one_bulk_intrinsic() {
+    let source = r#"
+pub fn entry() -> int {
+    let xs = box([1, 2]);
+    xs.extend([3, 4, 5]);
+    xs.len() * 10 + xs[4]
+}
+"#;
+    assert_eq!(run(source), Data::Int(55));
+    let module = compile(source.to_string()).expect("compile");
+    let instructions = p7::bytecode::disassemble(&module.instructions);
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::CallIntrinsicN(id, 3)
+            if *id == p7::bytecode::IntrinsicId::ArrayExtendLiteral as u32
+    )));
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|instruction| matches!(
+                instruction,
+                p7::bytecode::Instruction::CallIntrinsic(id)
+                    if *id == p7::bytecode::IntrinsicId::ArrayNew as u32
+            ))
+            .count(),
+        1,
+        "only the initial destination should be materialized"
+    );
+}
+
+#[test]
+fn value_array_extend_uses_bulk_storeback() {
+    let source = r#"
+pub fn entry() -> int {
+    let mut xs = [1];
+    xs.extend([2, 3, 4]);
+    xs[1] + xs[2] + xs[3]
+}
+"#;
+    assert_eq!(run(source), Data::Int(9));
+    let module = compile(source.to_string()).expect("compile");
+    let instructions = p7::bytecode::disassemble(&module.instructions);
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction,
+        p7::bytecode::Instruction::CallIntrinsicN(id, 3)
+            if *id == p7::bytecode::IntrinsicId::ArrayExtendLiteralValue as u32
+    )));
+}
+
+#[test]
 fn boxed_array_mutation_still_works() {
     let result = run(r#"
 pub fn entry() -> int {

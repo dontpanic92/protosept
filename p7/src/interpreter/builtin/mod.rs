@@ -48,6 +48,8 @@ pub(crate) fn register_builtin_functions(ctx: &mut Context) {
     ctx.register_host_function("array.remove".to_string(), array::array_remove);
     ctx.register_host_function("array.index_of".to_string(), array::array_index_of);
     ctx.register_host_function("array.join".to_string(), array::array_join);
+    ctx.register_host_function("array.extend".to_string(), array::array_extend);
+    ctx.register_host_function("array.extend_value".to_string(), array::array_extend_value);
     ctx.register_host_function("array.map".to_string(), array::array_map);
     ctx.register_host_function("array.filter".to_string(), array::array_filter);
     ctx.register_host_function("array.reduce".to_string(), array::array_reduce);
@@ -115,5 +117,27 @@ pub(crate) fn invoke_intrinsic(
         IntrinsicId::ArrayRemove => array::array_remove(ctx),
         IntrinsicId::ArrayIndexOf => array::array_index_of(ctx),
         IntrinsicId::ArrayJoin => array::array_join(ctx),
+        IntrinsicId::ArrayExtend => array::array_extend(ctx),
+        IntrinsicId::ArrayExtendValue => array::array_extend_value(ctx),
+        IntrinsicId::ArrayExtendLiteral => Err(RuntimeError::Other(
+            "array.extend_literal requires an element-count operand".into(),
+        )),
+        IntrinsicId::ArrayExtendLiteralValue => Err(RuntimeError::Other(
+            "array.extend_literal_value requires an element-count operand".into(),
+        )),
+    }
+}
+
+pub(crate) fn invoke_intrinsic_n(
+    ctx: &mut Context,
+    id: u32,
+    count: u32,
+) -> crate::interpreter::context::ContextResult<()> {
+    match IntrinsicId::try_from_id(id)
+        .ok_or_else(|| RuntimeError::Other(format!("Unknown intrinsic id: {id}")))?
+    {
+        IntrinsicId::ArrayExtendLiteral => array::array_extend_literal(ctx, count),
+        IntrinsicId::ArrayExtendLiteralValue => array::array_extend_literal_value(ctx, count),
+        _ => invoke_intrinsic(ctx, id),
     }
 }

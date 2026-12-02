@@ -230,6 +230,105 @@ pub(crate) fn array_push(ctx: &mut Context) -> ContextResult<()> {
     })
 }
 
+pub(crate) fn array_extend(ctx: &mut Context) -> ContextResult<()> {
+    let source = pop_array(ctx, "array.extend source")?;
+    let box_ref = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(destination) => {
+            std::rc::Rc::make_mut(destination).extend(source.iter().cloned());
+            Ok(())
+        }
+        _ => Err(RuntimeError::Other(
+            "array.extend: expected an array location".into(),
+        )),
+    })
+}
+
+pub(crate) fn array_extend_value(ctx: &mut Context) -> ContextResult<()> {
+    let source = pop_array(ctx, "array.extend_value source")?;
+    let destination = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    match destination {
+        Data::Array(mut destination) => {
+            std::rc::Rc::make_mut(&mut destination).extend(source.iter().cloned());
+            ctx.stack_frame_mut()?.stack.push(Data::Array(destination));
+            Ok(())
+        }
+        _ => Err(RuntimeError::Other(
+            "array.extend_value: receiver must be a value array".into(),
+        )),
+    }
+}
+
+pub(crate) fn array_extend_literal(ctx: &mut Context, count: u32) -> ContextResult<()> {
+    let elements = pop_array_elements(ctx, count, "array.extend literal")?;
+    let box_ref = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    ctx.mutate_location(box_ref, |value| match value {
+        Data::Array(destination) => {
+            std::rc::Rc::make_mut(destination).extend(elements);
+            Ok(())
+        }
+        _ => Err(RuntimeError::Other(
+            "array.extend literal: expected an array location".into(),
+        )),
+    })
+}
+
+pub(crate) fn array_extend_literal_value(ctx: &mut Context, count: u32) -> ContextResult<()> {
+    let elements = pop_array_elements(ctx, count, "array.extend literal")?;
+    let destination = ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?;
+    match destination {
+        Data::Array(mut destination) => {
+            std::rc::Rc::make_mut(&mut destination).extend(elements);
+            ctx.stack_frame_mut()?.stack.push(Data::Array(destination));
+            Ok(())
+        }
+        _ => Err(RuntimeError::Other(
+            "array.extend literal: receiver must be a value array".into(),
+        )),
+    }
+}
+
+fn pop_array(ctx: &mut Context, label: &str) -> ContextResult<std::rc::Rc<Vec<Data>>> {
+    match ctx
+        .stack_frame_mut()?
+        .stack
+        .pop()
+        .ok_or(RuntimeError::StackUnderflow)?
+    {
+        Data::Array(elements) => Ok(elements),
+        other => Err(RuntimeError::Other(format!(
+            "{label}: expected array, got {other:?}"
+        ))),
+    }
+}
+
+fn pop_array_elements(ctx: &mut Context, count: u32, label: &str) -> ContextResult<Vec<Data>> {
+    let stack = &mut ctx.stack_frame_mut()?.stack;
+    if stack.len() < count as usize + 1 {
+        return Err(RuntimeError::Other(format!(
+            "{label}: stack has too few elements"
+        )));
+    }
+    let start = stack.len() - count as usize;
+    Ok(stack.drain(start..).collect())
+}
+
 pub(crate) fn array_clear(ctx: &mut Context) -> ContextResult<()> {
     // Pop box reference from stack
     let box_ref = ctx

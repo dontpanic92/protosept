@@ -1751,6 +1751,11 @@ impl Generator {
 
         let spec: Option<(&str, Vec<Type>, Type)> = match field.name.as_str() {
             "push" => Some(("array.push_value", vec![elem.clone()], unit.clone())),
+            "extend" => Some((
+                "array.extend_value",
+                vec![Type::Array(Box::new(elem.clone()))],
+                unit.clone(),
+            )),
             "clear" => Some(("array.clear_value", vec![], unit.clone())),
             "insert" => Some((
                 "array.insert_value",
@@ -1793,6 +1798,28 @@ impl Generator {
                 object_expr.get_name()
             )));
         };
+
+        if intrinsic == "array.extend_value"
+            && let [(None, Expression::ArrayLiteral { elements, .. })] = arguments.as_slice()
+        {
+            for element in elements {
+                let got =
+                    self.generate_expression_with_expected_type(element.clone(), Some(&elem))?;
+                if !self.types_compatible(&got, &elem) {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: self.type_to_string(&elem),
+                        rhs: self.type_to_string(&got),
+                        pos: SourcePos::at(call_line, call_col),
+                    });
+                }
+            }
+            self.builder.call_intrinsic_n(
+                crate::bytecode::IntrinsicId::ArrayExtendLiteralValue,
+                elements.len() as u32,
+            );
+            self.builder.stvar(var_id);
+            return Ok(Some(ret_ty));
+        }
 
         // Receiver array is already on the stack; push positional arguments.
         let ordered = self.process_positional_arguments(

@@ -148,6 +148,10 @@ pub struct array<T>() {
     @intrinsic(name="array.push")
     pub fn push(box self, elem: T);
 
+    // Append every element from `values` to the boxed array.
+    @intrinsic(name="array.extend")
+    pub fn extend(box self, values: Self);
+
     // Remove all elements from the array
     @intrinsic(name="array.clear")
     pub fn clear(box self);

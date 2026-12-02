@@ -1524,6 +1524,13 @@ impl Context {
                         self.record_intrinsic_call(start.elapsed().as_nanos() as u64);
                     }
                 }
+                Instruction::CallIntrinsicN(intrinsic_id, argument) => {
+                    let start = self.profiling_enabled().then(std::time::Instant::now);
+                    super::super::builtin::invoke_intrinsic_n(self, intrinsic_id, argument)?;
+                    if let Some(start) = start {
+                        self.record_intrinsic_call(start.elapsed().as_nanos() as u64);
+                    }
+                }
                 Instruction::CallExternal(module_path_idx, symbol_name_idx) => {
                     let current_module_idx = self.stack_frame()?.module_idx;
                     let target = self.modules[current_module_idx]

@@ -77,6 +77,10 @@ pub enum IntrinsicId {
     ArrayRemove,
     ArrayIndexOf,
     ArrayJoin,
+    ArrayExtend,
+    ArrayExtendValue,
+    ArrayExtendLiteral,
+    ArrayExtendLiteralValue,
 }
 
 impl IntrinsicId {
@@ -101,6 +105,10 @@ impl IntrinsicId {
             "array.remove" => Self::ArrayRemove,
             "array.index_of" => Self::ArrayIndexOf,
             "array.join" => Self::ArrayJoin,
+            "array.extend" => Self::ArrayExtend,
+            "array.extend_value" => Self::ArrayExtendValue,
+            "array.extend_literal" => Self::ArrayExtendLiteral,
+            "array.extend_literal_value" => Self::ArrayExtendLiteralValue,
             _ => return None,
         })
     }
@@ -126,6 +134,10 @@ impl IntrinsicId {
             16 => Self::ArrayRemove,
             17 => Self::ArrayIndexOf,
             18 => Self::ArrayJoin,
+            19 => Self::ArrayExtend,
+            20 => Self::ArrayExtendValue,
+            21 => Self::ArrayExtendLiteral,
+            22 => Self::ArrayExtendLiteralValue,
             _ => return None,
         })
     }
@@ -408,6 +420,8 @@ pub enum Instruction {
     /// `InvokeHost`, this path does not establish host re-entry/root guards.
     #[brw(magic = 72u8)]
     CallIntrinsic(u32),
+    #[brw(magic = 73u8)]
+    CallIntrinsicN(u32, u32),
 }
 
 pub fn disassemble(instructions: &[u8]) -> Vec<Instruction> {

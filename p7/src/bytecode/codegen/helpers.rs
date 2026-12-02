@@ -423,6 +423,27 @@ impl Generator {
             self.builder.view_load();
         }
 
+        if intrinsic_name == "array.extend"
+            && let [(None, Expression::ArrayLiteral { elements, .. })] = arguments.as_slice()
+        {
+            for element in elements {
+                let got = self
+                    .generate_expression_with_expected_type(element.clone(), Some(&element_type))?;
+                if !self.types_compatible(&got, &element_type) {
+                    return Err(SemanticError::TypeMismatch {
+                        lhs: self.type_to_string(&element_type),
+                        rhs: self.type_to_string(&got),
+                        pos: SourcePos::at(call_line, call_col),
+                    });
+                }
+            }
+            self.builder.call_intrinsic_n(
+                crate::bytecode::IntrinsicId::ArrayExtendLiteral,
+                elements.len() as u32,
+            );
+            return Ok(Type::Primitive(PrimitiveType::Unit));
+        }
+
         // Use shared argument processing logic
         let ordered_exprs = self.process_arguments(
             &format!("array.{}", field.name),
